@@ -437,7 +437,38 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
+    if let Some(r) = forced_lane_pairs(h) {
+        return Some(r);
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
+}
+
+/// Local experiment (`LARP_LANE_PAIRS=all` or a comma-separated list of 16-hex-digit hashes):
+/// those programs take [`Rule::LanePairs`] in place of their table entry. Lane pairs refuses a
+/// program it cannot run exactly, and the program then takes its other forms as before.
+/// Whether `c` is one of the programs `LARP_LANE_PAIRS` names ([`forced_lane_pairs`]).
+pub(super) fn lane_pairs_forced(c: &Container) -> bool {
+    forced_lane_pairs(hash(c)).is_some()
+}
+
+fn forced_lane_pairs(h: u64) -> Option<Rule> {
+    static LIST: std::sync::OnceLock<Option<(bool, Vec<u64>)>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let v = std::env::var("LARP_LANE_PAIRS").ok()?;
+        let v = v.trim();
+        if v.is_empty() || v == "0" {
+            return None;
+        }
+        if v.eq_ignore_ascii_case("all") {
+            return Some((true, Vec::new()));
+        }
+        Some((false, v.split(',').filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()))
+    });
+    match list {
+        Some((true, _)) => Some(Rule::LanePairs),
+        Some((false, hashes)) if hashes.contains(&h) => Some(Rule::LanePairs),
+        _ => None,
+    }
 }
 
 /// [`rules_for`] of a program no table names.

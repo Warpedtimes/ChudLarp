@@ -572,7 +572,21 @@ fn emit_forms(
     {
         let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
         if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
+            form_note(c, "rule-local-waves", &local);
             return local.map(|(shader, _)| shader);
+        }
+    }
+    // A program named in [`by_hash`] for lane pairs: tried before anything else, also when the
+    // program would translate as it is (two host waves meeting around its LDS accesses).
+    if by_hash::lane_pairs_forced(c)
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && host_uses_wave32()
+    {
+        let paired = lane_pairs(c, native, p);
+        if matches!(&paired, Ok((_, wave)) if *wave != Some(64)) {
+            form_note(c, "lane-pairs(first)", &paired);
+            return paired.map(|(shader, _)| shader);
         }
     }
     let original = emit_program(c, native, p, st, io, res);
@@ -589,6 +603,9 @@ fn emit_forms(
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
+    if !stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
+        form_note(c, "as-is", &original);
+    }
     if stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
@@ -596,6 +613,7 @@ fn emit_forms(
         if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
             let paired = lane_pairs(c, native, p);
             if done(&paired) {
+                form_note(c, "lane-pairs", &paired);
                 return paired.map(|(shader, _)| shader);
             }
         }
@@ -626,6 +644,7 @@ fn emit_forms(
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
             let again = widen(c, native, p, false, Some((st, io, res)));
             if done(&again) {
+                form_note(c, "rule-wave-wide(exchange)", &again);
                 return again.map(|(shader, _)| shader);
             }
         }
@@ -637,6 +656,7 @@ fn emit_forms(
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
             let again = lower::with_made(|| widen(c, native, p, false, Some((st, io, res))));
             if done(&again) {
+                form_note(c, "rule-wave-wide-made(exchange)", &again);
                 return again.map(|(shader, _)| shader);
             }
         }
@@ -645,6 +665,7 @@ fn emit_forms(
             if let Some((p, st, io, res)) = f {
                 let again = emit_program(c, native, p, st, io, res);
                 if done(&again) {
+                    form_note(c, "reshaped(exchange?)", &again);
                     return again.map(|(shader, _)| shader);
                 }
             }
@@ -664,6 +685,7 @@ fn emit_forms(
                 if let Some((p, st, io, res)) = &*deep {
                     let again = emit_program(c, native, p, st, io, res);
                     if done(&again) {
+                        form_note(c, "deep-no-skips(exchange)", &again);
                         return again.map(|(shader, _)| shader);
                     }
                 }
@@ -675,6 +697,7 @@ fn emit_forms(
                 if by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
                     let again = lower::with_console_branches(|| widen(c, native, p, true, None));
                     if done(&again) {
+                        form_note(c, "rule-console-branches(exchange)", &again);
                         return again.map(|(shader, _)| shader);
                     }
                 }
@@ -692,6 +715,7 @@ fn emit_forms(
             if idiom(p, st) == exact {
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 if done(&local) {
+                    form_note(c, if exact { "local-waves(exact)" } else { "local-waves(APPROXIMATE)" }, &local);
                     return local.map(|(shader, _)| shader);
                 }
             }
@@ -701,6 +725,7 @@ fn emit_forms(
                 {
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
+                        form_note(c, if exact { "local-waves(exact)" } else { "local-waves(APPROXIMATE)" }, &local);
                         return local.map(|(shader, _)| shader);
                     }
                 }
@@ -712,12 +737,14 @@ fn emit_forms(
                 if let Some((p, st, io, res)) = f {
                     let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
+                        form_note(c, "local-any(APPROXIMATE)", &local);
                         return local.map(|(shader, _)| shader);
                     }
                 }
             }
             let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
             if done(&local) {
+                form_note(c, "local-any(APPROXIMATE)", &local);
                 return local.map(|(shader, _)| shader);
             }
         }
@@ -742,6 +769,7 @@ fn emit_forms(
             let first = std::ptr::eq(base, p).then_some((st, io, res));
             let again = widen(c, native, base, false, first);
             if done(&again) {
+                form_note(c, "widen-late(barriers-in-branches)", &again);
                 return again.map(|(shader, _)| shader);
             }
         }
@@ -760,6 +788,7 @@ fn emit_forms(
                 let (again, wide) =
                     ir::without_stall_guard(|| emit_forms(c, native, p, st, io, res));
                 if again.is_ok() && !wide {
+                    form_note_plain(c, "no-stall-guard");
                     return again;
                 }
             }
@@ -1238,4 +1267,27 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+/// Local diagnostics (`LARP_FORM_LOG=1`): which form a console wave64 compute program took on
+/// a host of 32-lane waves, one stderr line per program: `WAVEFORM <hash> <form> meetings=<n>`.
+fn form_log_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FORM_LOG").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+fn form_note(c: &Container, form: &str, r: &Result<(HostShader, Option<u32>), ShaderError>) {
+    if form_log_on() {
+        let meetings = match r {
+            Ok((shader, _)) => format!("{}", shader.lds_meetings[0]),
+            Err(_) => "err".to_string(),
+        };
+        eprintln!("WAVEFORM {:016x} {form} meetings={meetings}", by_hash::hash(c));
+    }
+}
+
+fn form_note_plain(c: &Container, form: &str) {
+    if form_log_on() {
+        eprintln!("WAVEFORM {:016x} {form}", by_hash::hash(c));
+    }
 }
