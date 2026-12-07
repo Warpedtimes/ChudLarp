@@ -1900,7 +1900,9 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     vec![
         (C::Menu, keys(MENU)),
         (C::View, keys(VIEW)),
-        (C::A, keys(A)),
+        // Local: `ui_accept` keys (Space) name A in prompts: A prompts are
+        // mostly select / accept on the phone and in menus.
+        (C::A, then(cfg.ui_accept_vks.clone(), &keys(A))),
         (C::B, keys(B)),
         (C::X, keys(X)),
         (C::Y, keys(Y)),
