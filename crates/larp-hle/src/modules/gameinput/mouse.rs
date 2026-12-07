@@ -545,6 +545,26 @@ struct Bindings {
     right_drag_vks: Vec<u8>,
     /// Pilot-seat keys. None by default.
     flight: FlightBinds,
+    /// Local: keys that press A instead of their own binding while a menu-like
+    /// screen is up (`ui_accept`, e.g. Space jumps in play and selects in menus).
+    ui_accept_vks: Vec<u8>,
+    /// Local: extra HUD component hashes that count as a menu-like screen (`ui_hud`, hex).
+    ui_hud_hashes: Vec<u32>,
+}
+
+fn parse_hud_hashes(custom: &HashMap<String, String>) -> Vec<u32> {
+    custom
+        .get("ui_hud")
+        .map(|raw| {
+            raw.split(',')
+                .filter_map(|p| {
+                    let p = p.trim();
+                    let p = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")).unwrap_or(p);
+                    u32::from_str_radix(p, 16).ok()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn parse_vk(name: &str) -> Option<u8> {
@@ -926,6 +946,8 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
             fire: optional_keys(&["flight_fire", "flightfire"]),
             gear: optional_keys(&["flight_gear", "flightgear"]),
         },
+        ui_accept_vks: optional_keys(&["ui_accept"]),
+        ui_hud_hashes: parse_hud_hashes(custom),
     }
 }
 
@@ -1959,6 +1981,37 @@ pub fn weapon_read_wanted() -> bool {
 
 /// On foot and unarmed, LMB also presses X (melee) when `lmb_melee` is on.
 /// Unknown weapon state: nothing, so hip fire never reloads.
+/// Local diagnostics (`LARP_HUD_LOG=1`): logs the shown HUD components when
+/// they change (at most every 250 ms), to find a screen's hash for `ui_hud`.
+fn hud_log(ui_screen: bool) {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_HUD_LOG").is_ok_and(|v| v.trim() == "1"));
+    static STATE: std::sync::Mutex<(u64, Vec<u32>)> = std::sync::Mutex::new((0, Vec::new()));
+    if !*ON {
+        return;
+    }
+    let now = super::now();
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if now.saturating_sub(state.0) < 250_000 {
+        return;
+    }
+    state.0 = now;
+    let shown = crate::mousehook::visible_hud_hashes();
+    if shown != state.1 {
+        let added: Vec<String> = shown.iter().filter(|h| !state.1.contains(h)).map(|h| format!("{h:#010x}")).collect();
+        let removed: Vec<String> = state.1.iter().filter(|h| !shown.contains(h)).map(|h| format!("{h:#010x}")).collect();
+        tracing::info!(
+            ?added,
+            ?removed,
+            shown = shown.len(),
+            ui_screen,
+            camera_live = crate::mousehook::camera_live(),
+            "hud log: shown HUD components changed"
+        );
+        state.1 = shown;
+    }
+}
+
 fn apply_lmb_melee(on_foot: bool, wheel_open: bool, mb: u32, enabled: bool, unarmed: Option<bool>, buttons: &mut u32) {
     if enabled && on_foot && !wheel_open && mb & MB_LEFT != 0 && unarmed == Some(true) {
         *buttons |= X;
@@ -3260,6 +3313,24 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         right_trigger = 1.0;
     }
 
+    // Local: `ui_accept` keys press A (select) instead of their own binding
+    // while a menu-like screen is up: the map, a pause / front end / shop
+    // screen, a `ui_hud` component, or no gameplay camera asked for lately.
+    let ui_screen = !driving
+        && !flying
+        && (map_open
+            || crate::mousehook::ui_screen_active(&cfg.ui_hud_hashes)
+            || (direct_active && !wheel_open && !mouse_on_pad && !crate::mousehook::camera_live()));
+    if !cfg.ui_accept_vks.is_empty() && ui_screen && any_bound_vk_held(keys, mb, &cfg.ui_accept_vks) {
+        for &(vk, bit) in &cfg.buttons {
+            if cfg.ui_accept_vks.contains(&vk) {
+                buttons &= !bit;
+            }
+        }
+        buttons |= A;
+    }
+    hud_log(ui_screen);
+
     // Weapon-aware extras (off unless asked): unarmed LMB melee, and the
     // aiming sensitivity. The weapon is read only when one of them is on.
     let weapon_extras = LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0;
@@ -3708,6 +3779,8 @@ mod tests {
             left_drag_vks: Vec::new(),
             right_drag_vks: Vec::new(),
             flight: FlightBinds::default(),
+            ui_accept_vks: Vec::new(),
+            ui_hud_hashes: Vec::new(),
         }
     }
 
