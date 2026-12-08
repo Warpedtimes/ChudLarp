@@ -3005,14 +3005,15 @@ fn any_bound_vk_held(keys: &[KeyState], mb: u32, vks: &[u8]) -> bool {
 /// Local: on a menu-like screen, held `ui_accept` / `ui_lb` / `ui_rb` keys
 /// press A / LB / RB instead of the buttons they are bound to in play (Space
 /// selects instead of jumping, the arrows switch tabs instead of moving the
-/// d-pad left / right).
-fn ui_remap(cfg: &Bindings, keys: &[KeyState], mb: u32, mut buttons: u32) -> u32 {
-    for (vks, target) in [
-        (&cfg.ui_accept_vks, A),
-        (&cfg.ui_lb_vks, LEFT_SHOULDER),
-        (&cfg.ui_rb_vks, RIGHT_SHOULDER),
+/// d-pad left / right). `tabs`: whether the `ui_lb` / `ui_rb` keys count
+/// here (menus proper, not the phone).
+fn ui_remap(cfg: &Bindings, keys: &[KeyState], mb: u32, mut buttons: u32, tabs: bool) -> u32 {
+    for (vks, target, on) in [
+        (&cfg.ui_accept_vks, A, true),
+        (&cfg.ui_lb_vks, LEFT_SHOULDER, tabs),
+        (&cfg.ui_rb_vks, RIGHT_SHOULDER, tabs),
     ] {
-        if vks.is_empty() || !any_bound_vk_held(keys, mb, vks) {
+        if !on || vks.is_empty() || !any_bound_vk_held(keys, mb, vks) {
             continue;
         }
         for &(vk, bit) in &cfg.buttons {
@@ -3490,8 +3491,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         && (map_open
             || crate::mousehook::ui_screen_active(&cfg.ui_hud_hashes)
             || (direct_active && !wheel_open && !mouse_on_pad && !crate::mousehook::camera_live()));
+    // Local: the arrow tabs (`ui_lb` / `ui_rb`) only on menu screens proper,
+    // not on the `ui_hud` extras such as the phone, whose home screen moves
+    // by the d-pad (the arrows).
+    let tab_screen = ui_screen
+        && (map_open
+            || crate::mousehook::ui_screen_active(&[])
+            || (direct_active && !wheel_open && !mouse_on_pad && !crate::mousehook::camera_live()));
     if ui_screen {
-        buttons = ui_remap(&cfg, keys, mb, buttons);
+        buttons = ui_remap(&cfg, keys, mb, buttons, tab_screen);
     }
     hud_log(ui_screen);
 
@@ -4042,8 +4050,16 @@ mod tests {
         cfg.buttons.extend([(0x25, LEFT), (0x26, UP)]);
         let on_menu = |held: &[KeyState]| {
             let raw = eval_buttons(&cfg, held, 0, false, false, false);
-            ui_remap(&cfg, held, 0, raw)
+            ui_remap(&cfg, held, 0, raw, true)
         };
+        // On the phone (no tabs): Space still selects, the arrows stay the d-pad.
+        let on_phone = |held: &[KeyState]| {
+            let raw = eval_buttons(&cfg, held, 0, false, false, false);
+            ui_remap(&cfg, held, 0, raw, false)
+        };
+        assert_eq!(on_phone(&[ks(0x25)]), LEFT);
+        assert_eq!(on_phone(&[ks(0x27)]), RIGHT);
+        assert_eq!(on_phone(&[ks(0x20)]), A);
         // In play (no remap) the arrows are the d-pad and Space is X.
         assert_eq!(eval_buttons(&cfg, &[ks(0x25)], 0, false, false, false), LEFT);
         assert_eq!(eval_buttons(&cfg, &[ks(0x27)], 0, false, false, false), RIGHT);
@@ -4060,7 +4076,7 @@ mod tests {
         assert_eq!(on_menu(&[ks(0x25), ks(0x26)]), LEFT_SHOULDER | UP);
         // Not configured: nothing changes.
         let plain = default_bindings();
-        assert_eq!(ui_remap(&plain, &[ks(0x25)], 0, LEFT), LEFT);
+        assert_eq!(ui_remap(&plain, &[ks(0x25)], 0, LEFT, true), LEFT);
     }
 
     #[test]
