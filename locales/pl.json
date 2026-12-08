@@ -90,11 +90,8 @@
         "look.section.camera": "Kamera",
         "look.section.compat": "Mody zgodności",
         "look.section.detail": "Szczegóły",
-<<<<<<< HEAD
         "look.section.effects": "Efekty ekranu",
-=======
         "look.section.fov": "Pole widzenia",
->>>>>>> pr-3929
         "look.section.generation": "Generowanie klatek",
         "look.section.image": "Obraz",
         "look.section.indicators": "Wskaźniki na ekranie",

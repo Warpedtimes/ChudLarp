@@ -57,15 +57,12 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
-<<<<<<< HEAD
     /// The title's vignette (`larp_hle::screenfx`): 0 left out, 1 as the
     /// title draws it.
     Vignette,
-=======
     /// The gameplay camera's horizontal field of view at 16:9 in one view,
     /// degrees (`larp_hle::fov`).
     Fov(FovView),
->>>>>>> pr-3929
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -95,11 +92,8 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
-<<<<<<< HEAD
             Target::Vignette => Some("on"),
-=======
             Target::Fov(_) => Some("the title's own"),
->>>>>>> pr-3929
         }
     }
 
@@ -120,11 +114,8 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
-<<<<<<< HEAD
             | Target::Vignette
-=======
             | Target::Fov(_)
->>>>>>> pr-3929
             | Target::Language => false,
         }
     }

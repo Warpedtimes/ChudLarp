@@ -91,11 +91,8 @@
         "look.section.camera": "Kamera",
         "look.section.compat": "Uyumluluk modları",
         "look.section.detail": "Ayrıntı",
-<<<<<<< HEAD
         "look.section.effects": "Ekran efektleri",
-=======
         "look.section.fov": "Görüş alanı",
->>>>>>> pr-3929
         "look.section.generation": "Kare üretimi",
         "look.section.image": "Görüntü",
         "look.section.indicators": "Ekran göstergeleri",

@@ -94,11 +94,8 @@
         "look.section.camera": "镜头",
         "look.section.compat": "兼容性模组",
         "look.section.detail": "细节",
-<<<<<<< HEAD
         "look.section.effects": "画面特效",
-=======
         "look.section.fov": "视野",
->>>>>>> pr-3929
         "look.section.generation": "帧生成",
         "look.section.image": "画面",
         "look.section.indicators": "屏幕指示",

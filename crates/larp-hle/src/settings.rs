@@ -356,11 +356,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
-<<<<<<< HEAD
         Target::Vignette => crate::screenfx::set(value == Some(0.0)),
-=======
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
->>>>>>> pr-3929
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -414,11 +411,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
-<<<<<<< HEAD
-        Target::Language | Target::FirstPerson | Target::Vignette | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
-=======
-        Target::Language | Target::FirstPerson | Target::Fov(_) | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
->>>>>>> pr-3929
+        Target::Language | Target::FirstPerson | Target::Vignette | Target::Fov(_) | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -991,11 +984,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
-<<<<<<< HEAD
             | Target::Vignette
-=======
             | Target::Fov(_)
->>>>>>> pr-3929
             | Target::Language => None,
         }
     }
@@ -1042,11 +1032,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
-<<<<<<< HEAD
             | Target::Vignette
-=======
             | Target::Fov(_)
->>>>>>> pr-3929
             | Target::Language => {}
         }
     }

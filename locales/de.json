@@ -94,11 +94,8 @@
         "look.section.camera": "Kamera",
         "look.section.compat": "Kompatibilitätsmods",
         "look.section.detail": "Detail",
-<<<<<<< HEAD
         "look.section.effects": "Bildschirmeffekte",
-=======
         "look.section.fov": "Sichtfeld",
->>>>>>> pr-3929
         "look.section.generation": "Bildgenerierung",
         "look.section.image": "Bild",
         "look.section.indicators": "Anzeigen auf dem Bildschirm",
