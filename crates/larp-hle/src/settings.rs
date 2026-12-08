@@ -283,7 +283,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         // One of the option's own values, by its text.
-        Target::HudPlacement | Target::HudScale | Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three, 5 four, 6 five.
         Target::FrameGeneration => match text.trim() {
@@ -356,7 +356,11 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+<<<<<<< HEAD
         Target::Vignette => crate::screenfx::set(value == Some(0.0)),
+=======
+        Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
+>>>>>>> pr-3929
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -410,7 +414,11 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
+<<<<<<< HEAD
         Target::Language | Target::FirstPerson | Target::Vignette | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+=======
+        Target::Language | Target::FirstPerson | Target::Fov(_) | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+>>>>>>> pr-3929
     }
 }
 
@@ -983,7 +991,11 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+<<<<<<< HEAD
             | Target::Vignette
+=======
+            | Target::Fov(_)
+>>>>>>> pr-3929
             | Target::Language => None,
         }
     }
@@ -1030,7 +1042,11 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+<<<<<<< HEAD
             | Target::Vignette
+=======
+            | Target::Fov(_)
+>>>>>>> pr-3929
             | Target::Language => {}
         }
     }
