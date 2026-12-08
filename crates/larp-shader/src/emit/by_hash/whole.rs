@@ -63,16 +63,6 @@
     // 0x7b90).
     (0xbc76_c37f_9fa3_672b, Rule::WaveWide),
     (0x12b0_005a_30bc_18a9, Rule::WaveWide),
-    // shadowmask:CS_RTConstantCostShadowsTileClassificationNormalCones (15 x 9 groups over the
-    // 120 x 68 grid of 16 x 16-pixel tiles, one console wave an 8 x 8 block of tiles). It decides
-    // per tile whether the local shadow is traced or taken flat, builds the trace passes' tile
-    // lists and writes the per-light grid (11520 x 136, R32) they and the light passes read.
-    // Without a rule it was taken last of all, as two host waves each with its own results (not
-    // the allocation idiom), so each 8 x 4 half of the block decided for itself: flat 16 px
-    // blocks in horizontal bands in the per-light grid and the lit picture (frame capture on an
-    // RTX 4070 Ti). With this rule it is the program as the console runs it, the host waves
-    // exchanging.
-    (0x2620_6188_6907_2a85, Rule::WaveWide),
     // The tiled shadow programs (`CS_ShadowRenderTiled*_9945271c`). A thread group is one
     // tile of the tile list (8 x 16 or 16 x 16 threads: two or four console waves); the code
     // steers the filtering of a wave's block of pixels by what its 64 lanes hold together,
@@ -125,26 +115,6 @@
     // of values made of scalars (0x268, 0x670, 0x3d84; be6c 0x64c, 0x1380, 0x13a4, 0x1de0).
     (0x922e1d0ee1e19a85, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCB
     (0xbe6ce5d849d51127, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCB
-    // The remaining unreplaced tiled shadow variants (`CS_ShadowRenderTiledMisc*` and
-    // `CS_ShadowRenderTiledCascadesAlpha*`): 8 x 16 (`56f3`, two console waves) or 16 x 16
-    // (four console waves), no LDS, no `s_barrier`. Their wave-wide values are the same kinds
-    // as above: first-lane tile-word reads (0xc4-0x120) and `s_bcnt1_i32_b64` wave votes
-    // deciding extra depth samples, alpha-weight masks, and the bit-14 epilogue (e.g.
-    // `65de` 0x2aac/0x4cc0, `31d7` 0x16bc/0x40b4/0x4e94/0x788c, `ab54` 0x17d0/0x4ec4/0x9c08,
-    // `b4b0` 0x4214/0x7fc8/0xb840/0xf5e0, `d7db` 0x1860/0x4f84/0x13308). Without `LanePairs`,
-    // the three PPPC variants (`b4b0`, `abd7`, `d7db`) fall back to approximate per-half-wave
-    // local waves, and the other seven take the stripped exchanged form (45-89 group barriers
-    // behind per-console-wave early-outs, the same form `804b` left in #391 / #1249).
-    (0x65de113e23fa4fdd, Rule::LanePairs), // CS_ShadowRenderTiledMisc
-    (0x466ec41d3f9d24c0, Rule::LanePairs), // CS_ShadowRenderTiledMiscPPPC
-    (0x56f3bf2d9388e5a7, Rule::LanePairs), // CS_ShadowRenderTiledMiscCBPPPC
-    (0x31d703207b51549a, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlpha
-    (0x240cb516c1af0bc3, Rule::LanePairs), // CS_ShadowRenderTiledMiscHair
-    (0x1d44a723bdebbf27, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlpha
-    (0xb4b0427232707598, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairPPPC
-    (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
-    (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
-    (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask
