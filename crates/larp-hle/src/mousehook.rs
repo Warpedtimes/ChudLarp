@@ -548,9 +548,9 @@ pub fn ui_screen_active(extra: &[u32]) -> bool {
             return true;
         }
         if let Some((entries, count)) = hud_table(base) {
-            return hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
-                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
-                || extra.iter().any(|&h| hud_comp_visible(base, entries, count, h));
+            return hud_comp_visible(base, entries, count, HUD_PAUSE_MENU, 0)
+                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU, 0)
+                || extra.iter().any(|&h| hud_comp_visible(base, entries, count, h, 0));
         }
     }
     false
@@ -569,7 +569,7 @@ pub fn visible_hud_hashes() -> Vec<u32> {
         if let Some((entries, count)) = hud_table(base) {
             for i in 0..count {
                 let hash = ((entries + (i * 16) as u64) as *const u32).read_unaligned();
-                if hud_comp_visible(base, entries, count, hash) {
+                if hud_comp_visible(base, entries, count, hash, 0) {
                     out.push(hash);
                 }
             }
