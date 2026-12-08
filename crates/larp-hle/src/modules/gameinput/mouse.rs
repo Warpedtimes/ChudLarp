@@ -554,6 +554,11 @@ struct Bindings {
     /// Local: keys that press A instead of their own binding while a menu-like
     /// screen is up (`ui_accept`, e.g. Space jumps in play and selects in menus).
     ui_accept_vks: Vec<u8>,
+    /// Local: keys that press LB / RB instead of their own binding while a
+    /// menu-like screen is up (`ui_lb` / `ui_rb`, e.g. the arrows switch
+    /// menu and phone tabs). None by default.
+    ui_lb_vks: Vec<u8>,
+    ui_rb_vks: Vec<u8>,
     /// Local: extra HUD component hashes that count as a menu-like screen (`ui_hud`, hex).
     ui_hud_hashes: Vec<u32>,
 }
@@ -1011,6 +1016,8 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
             gear: optional_keys(&["flight_gear", "flightgear"]),
         },
         ui_accept_vks: optional_keys(&["ui_accept"]),
+        ui_lb_vks: optional_keys(&["ui_lb"]),
+        ui_rb_vks: optional_keys(&["ui_rb"]),
         ui_hud_hashes: parse_hud_hashes(custom),
     }
 }
@@ -1960,9 +1967,11 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     vec![
         (C::Menu, keys(MENU)),
         (C::View, keys(VIEW)),
-        // Local: `ui_accept` keys (Space) name A in prompts: A prompts are
-        // mostly select / accept on the phone and in menus.
-        (C::A, then(cfg.ui_accept_vks.clone(), &keys(A))),
+        // Local: A prompts name the keys that press A everywhere (Shift /
+        // Enter) before the `ui_accept` keys (Space), which press A only on a
+        // menu-like screen: in play Space is jump, and an in-world A prompt
+        // (a repair, a pick-up) labelled Space could not be answered with it.
+        (C::A, then(keys(A), &cfg.ui_accept_vks)),
         (C::B, keys(B)),
         (C::X, keys(X)),
         (C::Y, keys(Y)),
@@ -2993,6 +3002,29 @@ fn any_bound_vk_held(keys: &[KeyState], mb: u32, vks: &[u8]) -> bool {
     vks.iter().any(|&vk| bound_vk_held(keys, mb, vk))
 }
 
+/// Local: on a menu-like screen, held `ui_accept` / `ui_lb` / `ui_rb` keys
+/// press A / LB / RB instead of the buttons they are bound to in play (Space
+/// selects instead of jumping, the arrows switch tabs instead of moving the
+/// d-pad left / right).
+fn ui_remap(cfg: &Bindings, keys: &[KeyState], mb: u32, mut buttons: u32) -> u32 {
+    for (vks, target) in [
+        (&cfg.ui_accept_vks, A),
+        (&cfg.ui_lb_vks, LEFT_SHOULDER),
+        (&cfg.ui_rb_vks, RIGHT_SHOULDER),
+    ] {
+        if vks.is_empty() || !any_bound_vk_held(keys, mb, vks) {
+            continue;
+        }
+        for &(vk, bit) in &cfg.buttons {
+            if vks.contains(&vk) && bound_vk_held(keys, mb, vk) {
+                buttons &= !bit;
+            }
+        }
+        buttons |= target;
+    }
+    buttons
+}
+
 /// Whether `vk` names a mouse button (Mouse1..Mouse5), not a keyboard key.
 fn is_mouse_vk(vk: u8) -> bool {
     matches!(vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06)
@@ -3458,13 +3490,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         && (map_open
             || crate::mousehook::ui_screen_active(&cfg.ui_hud_hashes)
             || (direct_active && !wheel_open && !mouse_on_pad && !crate::mousehook::camera_live()));
-    if !cfg.ui_accept_vks.is_empty() && ui_screen && any_bound_vk_held(keys, mb, &cfg.ui_accept_vks) {
-        for &(vk, bit) in &cfg.buttons {
-            if cfg.ui_accept_vks.contains(&vk) {
-                buttons &= !bit;
-            }
-        }
-        buttons |= A;
+    if ui_screen {
+        buttons = ui_remap(&cfg, keys, mb, buttons);
     }
     hud_log(ui_screen);
 
@@ -4000,8 +4027,50 @@ mod tests {
             right_drag_vks: Vec::new(),
             flight: FlightBinds::default(),
             ui_accept_vks: Vec::new(),
+            ui_lb_vks: Vec::new(),
+            ui_rb_vks: Vec::new(),
             ui_hud_hashes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn ui_remap_turns_space_into_a_and_the_arrows_into_the_shoulders() {
+        let mut cfg = default_bindings();
+        cfg.ui_accept_vks = vec![0x20];
+        cfg.ui_lb_vks = vec![0x25];
+        cfg.ui_rb_vks = vec![0x27];
+        cfg.buttons.extend([(0x25, LEFT), (0x26, UP)]);
+        let on_menu = |held: &[KeyState]| {
+            let raw = eval_buttons(&cfg, held, 0, false, false, false);
+            ui_remap(&cfg, held, 0, raw)
+        };
+        // In play (no remap) the arrows are the d-pad and Space is X.
+        assert_eq!(eval_buttons(&cfg, &[ks(0x25)], 0, false, false, false), LEFT);
+        assert_eq!(eval_buttons(&cfg, &[ks(0x27)], 0, false, false, false), RIGHT);
+        assert_eq!(eval_buttons(&cfg, &[ks(0x20)], 0, false, false, false), X);
+        // On a menu-like screen they are LB / RB / A, without the d-pad or X.
+        assert_eq!(on_menu(&[ks(0x25)]), LEFT_SHOULDER);
+        assert_eq!(on_menu(&[ks(0x27)]), RIGHT_SHOULDER);
+        assert_eq!(on_menu(&[ks(0x20)]), A);
+        // Tab / Q still press LB / RB there, and the other arrows stay the d-pad.
+        assert_eq!(on_menu(&[ks(0x09)]), LEFT_SHOULDER);
+        assert_eq!(on_menu(&[ks(b'Q')]), RIGHT_SHOULDER);
+        assert_eq!(on_menu(&[ks(0x26)]), UP);
+        // Holding Left with another d-pad key keeps that key's d-pad bit.
+        assert_eq!(on_menu(&[ks(0x25), ks(0x26)]), LEFT_SHOULDER | UP);
+        // Not configured: nothing changes.
+        let plain = default_bindings();
+        assert_eq!(ui_remap(&plain, &[ks(0x25)], 0, LEFT), LEFT);
+    }
+
+    #[test]
+    fn a_prompts_name_shift_before_the_menu_only_space() {
+        use larp_core::pad::PadControl as C;
+        let mut cfg = default_bindings();
+        cfg.ui_accept_vks = vec![0x20];
+        let a = keys_of(&bound_keys_of(&cfg), C::A);
+        assert_eq!(a.first(), Some(&0x10), "A prompts must name Shift first: {a:?}");
+        assert!(a.contains(&0x20));
     }
 
     fn keys_of(
