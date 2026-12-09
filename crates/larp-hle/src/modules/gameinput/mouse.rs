@@ -3072,6 +3072,12 @@ fn is_mouse_vk(vk: u8) -> bool {
 /// (useful in scripted vehicle seats where the game expects normal prompts).
 static FORCE_ON_FOOT_MODE: AtomicBool = AtomicBool::new(false);
 
+/// Local: whether A has gone into a menu tab's list (the arrows are the d-pad
+/// there, not the tab switches); see the arrow tabs where `ui_remap` is called.
+static MENU_IN_LIST: AtomicBool = AtomicBool::new(false);
+/// Local: the pad buttons of the last poll, for A / B press edges on menu screens.
+static MENU_PREV_BUTTONS: AtomicU32 = AtomicU32::new(0);
+
 fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     let len = x.hypot(y);
     if len > 1.0 { (x / len, y / len) } else { (x, y) }
@@ -3535,8 +3541,24 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         && (map_open
             || crate::mousehook::ui_screen_active(&[])
             || (direct_active && !wheel_open && !mouse_on_pad && !crate::mousehook::camera_live()));
+    // Local: as in the title's own menus, the arrows switch tabs on a menu's
+    // tab bar, and move the d-pad (change a value) once A has gone into a
+    // tab's list; B (back) or leaving the menu screen returns them to tabs.
+    if !tab_screen {
+        MENU_IN_LIST.store(false, Ordering::Relaxed);
+    }
+    let in_list = MENU_IN_LIST.load(Ordering::Relaxed);
     if ui_screen {
-        buttons = ui_remap(&cfg, keys, mb, buttons, tab_screen);
+        buttons = ui_remap(&cfg, keys, mb, buttons, tab_screen && !in_list);
+    }
+    let was = MENU_PREV_BUTTONS.swap(buttons, Ordering::Relaxed);
+    if tab_screen {
+        let pressed = buttons & !was;
+        if pressed & B != 0 {
+            MENU_IN_LIST.store(false, Ordering::Relaxed);
+        } else if pressed & A != 0 {
+            MENU_IN_LIST.store(true, Ordering::Relaxed);
+        }
     }
     hud_log(ui_screen);
 
