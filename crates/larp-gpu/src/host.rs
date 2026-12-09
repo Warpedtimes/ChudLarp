@@ -11047,7 +11047,6 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<Sent> {
-        let active = enter_submit_guard();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
