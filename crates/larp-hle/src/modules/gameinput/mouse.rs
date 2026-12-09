@@ -3072,6 +3072,46 @@ fn is_mouse_vk(vk: u8) -> bool {
 /// (useful in scripted vehicle seats where the game expects normal prompts).
 static FORCE_ON_FOOT_MODE: AtomicBool = AtomicBool::new(false);
 
+/// Local: how long a first stick click waits for the other (L3 + R3).
+const STICK_CHORD_MS: u64 = 150;
+/// Local: the stick chord's state: bits 0-31 the click held back (LEFT_STICK or
+/// RIGHT_STICK, 0 = none), bits 32-63 the ms (since STICK_CHORD_EPOCH) it waits until.
+static STICK_CHORD: AtomicU64 = AtomicU64::new(0);
+/// Local: the stick bits the title was last given, to see new presses.
+static STICK_CHORD_PREV: AtomicU32 = AtomicU32::new(0);
+static STICK_CHORD_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// Local: [`STICK_CHORD_MS`] grace for L3 + R3 pressed at nearly the same time.
+fn stick_chord(buttons: u32) -> u32 {
+    let both = LEFT_STICK | RIGHT_STICK;
+    let held = buttons & both;
+    let now = STICK_CHORD_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let state = STICK_CHORD.load(Ordering::Relaxed);
+    let (waiting, until) = (state as u32, state >> 32);
+    let prev = STICK_CHORD_PREV.load(Ordering::Relaxed);
+    let mut out = held;
+    if held == both {
+        // Both down: give both (at once, if one was held back).
+        STICK_CHORD.store(0, Ordering::Relaxed);
+    } else if waiting != 0 {
+        if now < until && held == waiting {
+            out = 0; // still waiting for the other click
+        } else if held == 0 {
+            // Released while waiting: a tap. Give it now (one poll at least).
+            out = waiting;
+            STICK_CHORD.store(0, Ordering::Relaxed);
+        } else {
+            STICK_CHORD.store(0, Ordering::Relaxed); // waited long enough
+        }
+    } else if held != 0 && held & !prev != 0 && prev & both == 0 {
+        // A first click with the other up: hold it back for a moment.
+        STICK_CHORD.store(u64::from(held) | (now + STICK_CHORD_MS) << 32, Ordering::Relaxed);
+        out = 0;
+    }
+    STICK_CHORD_PREV.store(if out == 0 && STICK_CHORD.load(Ordering::Relaxed) != 0 { held } else { out }, Ordering::Relaxed);
+    buttons & !both | out
+}
+
 /// Local: whether A has gone into a menu tab's list (the arrows are the d-pad
 /// there, not the tab switches); see the arrow tabs where `ui_remap` is called.
 static MENU_IN_LIST: AtomicBool = AtomicBool::new(false);
@@ -3559,6 +3599,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         } else if pressed & A != 0 {
             MENU_IN_LIST.store(true, Ordering::Relaxed);
         }
+    }
+    // Local: L3 + R3 together (the senses, Ctrl + C) need both in nearly the
+    // same frame. On foot, a first stick click waits up to STICK_CHORD_MS for
+    // the other so both reach the title at once; alone, it goes out late.
+    if !driving && !flying && !ui_screen {
+        buttons = stick_chord(buttons);
+    } else {
+        STICK_CHORD.store(0, Ordering::Relaxed);
     }
     hud_log(ui_screen);
 
