@@ -2189,6 +2189,7 @@ mod direct_tests {
             Arc::new(Shader {
                 stage,
                 hash: stage.to_owned(),
+                full_hash: [0; 32],
                 container: Vec::new(),
                 translated: translated(host),
                 quad: OnceLock::new(),

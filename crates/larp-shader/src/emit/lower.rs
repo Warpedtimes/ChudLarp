@@ -2476,6 +2476,34 @@ pub fn host_float_bits() -> u32 {
 
 #[cfg(test)]
 thread_local! {
+    static TEST_LDS_MEET_ALL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// For tests on this thread: force [`lds_meet_all_enabled`] on or off, or defer to the environment.
+#[cfg(test)]
+pub(crate) fn set_test_lds_meet_all(on: Option<bool>) -> Option<bool> {
+    TEST_LDS_MEET_ALL.replace(on)
+}
+
+/// #5531: `LARP_LDS_MEET_ALL=1` keeps every host-wave meeting of a split wave64 program,
+/// disabling the `lds_left_out` drop (unsound where its dataflow misses a cross-half
+/// dependency: RT-resolve dark-area glow on NVIDIA). Off by default. One of [`crate::SWITCHES`].
+pub fn lds_meet_all_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LDS_MEET_ALL.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("LARP_LDS_MEET_ALL").ok().is_some_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("on")
+        })
+    })
+}
+
+#[cfg(test)]
+thread_local! {
     static TEST_IEEE_MUL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_F16_RTZ_NATIVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
@@ -4158,7 +4186,8 @@ impl<'a> Lower<'a> {
                 }
             }
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].start) {
-                let left = self.lds_left.start.get(b).copied().unwrap_or(false);
+                let left = self.lds_left.start.get(b).copied().unwrap_or(false)
+                    && !lds_meet_all_enabled();
                 self.lds_counts[usize::from(left)] += 1;
                 if !left {
                     self.lds_meeting();
@@ -4183,7 +4212,8 @@ impl<'a> Lower<'a> {
             self.close_span();
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].exit) {
-                let left = self.lds_left.exit.get(b).copied().unwrap_or(false);
+                let left = self.lds_left.exit.get(b).copied().unwrap_or(false)
+                    && !lds_meet_all_enabled();
                 self.lds_counts[usize::from(left)] += 1;
                 if !left {
                     self.lds_meeting();
@@ -7942,7 +7972,7 @@ impl<'a> Lower<'a> {
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]);
         if lds_barrier {
             // (not before a read where no write lies since they met, `lds_left_out`)
-            let left = self.lds_left.reads.contains(&(b, i));
+            let left = self.lds_left.reads.contains(&(b, i)) && !lds_meet_all_enabled();
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
