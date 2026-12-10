@@ -1486,9 +1486,12 @@ impl Module {
                 if a == full { full } else { a.max(bound(b)) }
             }
             Op::Phi(ref incoming) if !incoming.is_empty() => {
+                // A join with many edges multiplies the walk: below one,
+                // look less deep (a smaller depth only gives a larger bound).
+                let below = if incoming.len() > 2 { (depth - 1).min(3) } else { depth - 1 };
                 let mut max = 0;
                 for &(x, _) in incoming {
-                    max = max.max(bound(x));
+                    max = max.max(self.unsigned_max(x, bits, below));
                     if max == full {
                         break;
                     }
