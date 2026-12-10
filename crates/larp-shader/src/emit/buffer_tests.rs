@@ -2878,6 +2878,34 @@ mod gpu {
         });
     }
 
+    /// `LARP_F16_RTZ_NATIVE`: the host's `legacyF32ToF16` gives the bits the bit path
+    /// gives toward zero, on the hardware (and WARP), for every class of f32.
+    #[test]
+    fn f16_rtz_native_matches_the_bit_path() {
+        let body = [vop2(0x02f, 0, vgpr(1), 2)];
+        let cases: Vec<[u32; 4]> = super::f16_cases().chunks(2).map(|p| [p[0], *p.get(1).unwrap_or(&0), 0, 0]).collect();
+        let bits = build_valu_cs(&body);
+        let was = crate::emit::lower::set_test_f16_rtz_native(Some(true));
+        let native = build_valu_cs(&body);
+        crate::emit::lower::set_test_f16_rtz_native(was);
+        assert_ne!(bits.dxil, native.dxil, "the switch changes nothing");
+        let mut want = std::collections::HashMap::new();
+        run_cases(&bits, &cases, |backend, case, got| {
+            want.insert((backend.to_owned(), case), got);
+        });
+        let mut bad: Vec<String> = Vec::new();
+        run_cases(&native, &cases, |backend, case, got| {
+            let w = want[&(backend.to_owned(), case)];
+            for (half, x) in [(0, case[0]), (16, case[1])] {
+                let (g, e) = (got >> half & 0xFFFF, w >> half & 0xFFFF);
+                if g != e && bad.len() < 40 {
+                    bad.push(format!("{backend}: {x:#010x} ({}) native {g:#06x} bits {e:#06x}", f32::from_bits(x)));
+                }
+            }
+        });
+        assert!(bad.is_empty(), "{} mismatches:\n{}", bad.len(), bad.join("\n"));
+    }
+
     /// Toward zero (`v_cvt_pkrtz_f16_f32`) stays on the bits, as before.
     #[test]
     fn round_toward_zero_f16_stays_on_the_bits() {

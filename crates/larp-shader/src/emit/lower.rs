@@ -2477,6 +2477,32 @@ pub fn host_float_bits() -> u32 {
 #[cfg(test)]
 thread_local! {
     static TEST_IEEE_MUL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_F16_RTZ_NATIVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_f16_rtz_native(on: Option<bool>) -> Option<bool> {
+    TEST_F16_RTZ_NATIVE.replace(on)
+}
+
+/// Whether f32 -> f16 conversions rounded toward zero (`v_cvt_pkrtz_f16_f32`, and
+/// 16-bit results where MODE says toward zero) use the host's own
+/// `dx.op.legacyF32ToF16` instead of ~25 integer instructions on the bits
+/// (`LARP_F16_RTZ_NATIVE=1` or `on`; off by default; NVIDIA only). D3D lets
+/// `f32tof16` round toward zero and NVIDIA's does; a NaN's payload is put back as the
+/// bit path keeps it. One of [`crate::SWITCHES`].
+pub fn f16_rtz_native() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_F16_RTZ_NATIVE.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("LARP_F16_RTZ_NATIVE").is_ok_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("on")
+        })
+    }) && host_nvidia()
 }
 
 #[cfg(test)]
@@ -5479,6 +5505,9 @@ impl<'a> Lower<'a> {
     /// zero, f32 denormals read as zero (they round to a zero either way); an overflow is
     /// the largest half; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if rtz && f16_rtz_native() {
+            return self.f16_bits_rtz_native(f);
+        }
         // Native SM 6.2 `fptrunc` (#3656) first where the host has it; else #3459's round_ne path.
         if !rtz && !host_uses_native_f16() {
             return self.f16_bits_nearest(f);
@@ -5546,6 +5575,31 @@ impl<'a> Lower<'a> {
     /// (by a power of two) to units of the half's last place in its binade (2^-24 below
     /// 2^-14) and rounded by `round_ne`, under the binade's exponent bits. Not the host's
     /// `fptrunc float to half`, whose rounding is its own (WARP's truncates).
+    /// [`Self::f16_bits`] toward zero by the host's `legacyF32ToF16` ([`f16_rtz_native`]).
+    fn f16_bits_rtz_native(&mut self, f: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let r = self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+        // The host's conversion makes every NaN one NaN; the bit path keeps the sign
+        // and the top of the payload, quieted (as RDNA2 converts).
+        let x = self.as_int(f);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k13, k16) = (k(self, 13), k(self, 16));
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let m = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, m);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        let infinity = k(self, 0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let nan = self.s.m.bin(c, Bin::Or, nan, sign);
+        self.s.m.select(c, is_nan, nan, r)
+    }
+
     fn f16_bits_nearest(&mut self, f: V) -> V {
         let c = self.cur;
         let x = self.as_int(f);
