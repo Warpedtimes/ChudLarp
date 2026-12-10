@@ -43,6 +43,11 @@
 //!   terms, masks and unsigned overflow tests that integer bounds prove can
 //!   not change their value are removed, and chains of integer casts
 //!   collapse to one cast (ported from VODKA sprints 2 and 5).
+//! - [`GUARDS`]: a value used only on one side of selects on one condition
+//!   need not be right in the other side's lanes, so a select on that
+//!   condition that feeds it gives its side (VODKA sprint 8). The lowering
+//!   guards each instruction of a lane-conditional region with the same
+//!   condition.
 //!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -77,13 +82,16 @@ pub const COALESCE: u32 = 128;
 /// Unsigned bounds: redundant clamps, masks and overflow tests; integer cast
 /// chains.
 pub const INT_RANGE: u32 = 256;
+/// A select whose every use only needs the lanes of one side gives that
+/// side.
+pub const GUARDS: u32 = 512;
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | COALESCE | INT_RANGE;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | COALESCE | INT_RANGE | GUARDS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 /// Passes left out when `LARP_SHADER_OPT` is unset (each still has its own
@@ -410,6 +418,32 @@ impl Facts {
     }
 }
 
+/// [`GUARDS`]: in which lanes a value's uses need it.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Demand {
+    /// No use (yet).
+    #[default]
+    Unused,
+    /// Only where the condition has this value.
+    When(V, bool),
+    /// Everywhere.
+    Always,
+}
+
+impl Demand {
+    /// Adds a use of `operand` that needs it where `self` says.
+    fn record(self, demands: &mut [Self], operand: V) {
+        if let V::Inst(i) = operand {
+            let previous = &mut demands[i as usize];
+            if *previous == Self::Unused {
+                *previous = self;
+            } else if *previous != self && self != Self::Unused {
+                *previous = Self::Always;
+            }
+        }
+    }
+}
+
 fn mask(bits: u32) -> u64 {
     if bits >= 64 { !0 } else { (1 << bits) - 1 }
 }
@@ -530,6 +564,19 @@ impl Module {
                 }
                 if !changed {
                     break;
+                }
+            }
+        }
+        if passes & GUARDS != 0 {
+            let fx = match &effects {
+                Some(e) => e.clone(),
+                None => self.effects(),
+            };
+            if self.remove_guarded_selects(&fx) {
+                dead_clean = false;
+                if passes & MERGING != 0 {
+                    // The chosen sides can make values the same again.
+                    self.merge(passes, &fx);
                 }
             }
         }
@@ -2874,6 +2921,114 @@ impl Module {
         }
 
         any_changed
+    }
+
+    /// [`GUARDS`]: whether `op`'s result in a lane depends only on its
+    /// operands in that lane and it cannot be undefined behaviour for any
+    /// operand values (so computing it for lanes whose result is discarded
+    /// is harmless). Memory, handles, lane and quad operations, and integer
+    /// division (undefined for a zero divisor) end the walk.
+    fn propagates_demand(&self, op: &Op) -> bool {
+        match op {
+            Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, ..) => false,
+            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) => true,
+            Op::Call(f, args) => {
+                let func = &self.funcs[*f as usize];
+                if func.attr != Some(Attr::ReadNone) {
+                    return false;
+                }
+                let Some(name) = func.name.strip_prefix("dx.op.") else {
+                    return false;
+                };
+                match name.split('.').next().unwrap_or("") {
+                    // FAbs .. Round_z: per-lane arithmetic (not the
+                    // derivatives, 83..86, nor bit ops on lanes).
+                    "unary" => args
+                        .first()
+                        .and_then(|&v| self.int_value(v))
+                        .is_some_and(|code| matches!(code, 6..=29)),
+                    "binary" | "tertiary" | "unaryBits" | "isSpecialFloat"
+                    | "legacyF16ToF32" | "legacyF32ToF16" => true,
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// [`GUARDS`]: a select `c ? t : f` whose every use only matters in the
+    /// lanes where `c` is true (false) gives `t` (`f`). What a value's uses
+    /// need is traced back from each select's arms through per-lane
+    /// arithmetic; a value used under different conditions, by a join, a
+    /// branch, memory or a lane operation is needed always. Returns whether
+    /// anything changed.
+    fn remove_guarded_selects(&mut self, effects: &[Effect]) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let mut demands = vec![Demand::Unused; self.insts.len()];
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        // A join reads its values on an edge, possibly a back edge: always.
+        for &b in &tree.order {
+            if let Some(Term::CondBr(c, ..)) = self.blocks[b].term {
+                Demand::Always.record(&mut demands, c);
+            }
+            for &p in &self.blocks[b].phis {
+                for_each_operand(&self.insts[p as usize].op, |v| {
+                    Demand::Always.record(&mut demands, v);
+                });
+            }
+        }
+        // Every use of a value is in a block the value's block dominates:
+        // walked backwards, the uses come first.
+        let mut changed = false;
+        for &b in tree.order.iter().rev() {
+            for &i in self.blocks[b].body.iter().rev() {
+                let op = &self.insts[i as usize].op;
+                let demand = demands[i as usize];
+                if demand == Demand::Unused && !self.has_effect(effects, i) {
+                    continue;
+                }
+                if let Op::Select(c, t, f) = *op {
+                    if let Demand::When(guard, holds) = demand
+                        && guard == c
+                    {
+                        let chosen = if holds { t } else { f };
+                        demand.record(&mut demands, chosen);
+                        repl[i as usize] = Some(chosen);
+                        changed = true;
+                    } else {
+                        Demand::Always.record(&mut demands, c);
+                        Demand::When(c, true).record(&mut demands, t);
+                        Demand::When(c, false).record(&mut demands, f);
+                    }
+                } else {
+                    let operands = if self.propagates_demand(op) {
+                        demand
+                    } else {
+                        Demand::Always
+                    };
+                    for_each_operand(op, |v| operands.record(&mut demands, v));
+                }
+            }
+        }
+        if !changed {
+            return false;
+        }
+        for blk in &mut self.blocks {
+            blk.body.retain(|&i| repl[i as usize].is_none());
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+        }
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+            }
+        }
+        true
     }
 
     /// Whether instruction `i` must stay whatever reads it.
@@ -6519,5 +6674,361 @@ mod int_range_tests {
             .map(|x| stores(&m, b).iter().map(|&v| eval(&m, v, x)).collect())
             .collect();
         assert_eq!(before, after);
+    }
+}
+
+/// [`GUARDS`] (VODKA sprint 8's tests, plus the integer division guard).
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    fn instruction(m: &Module, v: V) -> &Op {
+        let V::Inst(i) = v else {
+            panic!("expected an instruction")
+        };
+        &m.insts[i as usize].op
+    }
+
+    fn live(m: &Module, b: usize, v: V) -> bool {
+        matches!(v, V::Inst(i) if m.blocks[b].body.contains(&i))
+    }
+
+    /// Evaluates the small integer graphs below; a load is the input.
+    fn eval(m: &Module, v: V, input: u32) -> u32 {
+        if let Some((_, k)) = m.int_k(v) {
+            return k as u32;
+        }
+        let V::Inst(i) = v else { panic!("value") };
+        match m.insts[i as usize].op {
+            Op::Load(_) => input,
+            Op::Bin(op, a, b) => {
+                let (a, b) = (eval(m, a, input), eval(m, b, input));
+                match op {
+                    Bin::Add => a.wrapping_add(b),
+                    Bin::Sub => a.wrapping_sub(b),
+                    Bin::Mul => a.wrapping_mul(b),
+                    Bin::And => a & b,
+                    Bin::UDiv => a.checked_div(b).unwrap_or(u32::MAX),
+                    _ => panic!("{op:?}"),
+                }
+            }
+            Op::Cmp(p, a, b) => {
+                let (a, b) = (eval(m, a, input), eval(m, b, input));
+                u32::from(match p {
+                    pred::NE => a != b,
+                    pred::IUGT => a > b,
+                    pred::SGT => (a as i32) > (b as i32),
+                    _ => panic!("{p}"),
+                })
+            }
+            Op::Select(c, t, f) => {
+                if eval(m, c, input) != 0 {
+                    eval(m, t, input)
+                } else {
+                    eval(m, f, input)
+                }
+            }
+            ref op => panic!("{op:?}"),
+        }
+    }
+
+    #[test]
+    fn guarded_selects_fold_through_shared_arithmetic_in_either_arm() {
+        for holds in [true, false] {
+            let mut m = Module::default();
+            let (entry, left, right) = (m.new_block(), m.new_block(), m.new_block());
+            let i32t = m.int(32);
+            let ptr = m.global("varying", i32t, 3);
+            let x = m.load(entry, ptr);
+            let zero = m.i32(0);
+            let one = m.i32(1);
+            let two = m.i32(2);
+            let guard = m.cmp(entry, pred::NE, x, zero);
+            let choose_path = m.cmp(entry, pred::IUGT, x, two);
+            let inner = m.select(entry, guard, x, one);
+            let sum = m.bin(entry, Bin::Add, inner, two);
+            m.terminate(entry, Term::CondBr(choose_path, left, right));
+            let mut results = Vec::new();
+            for (b, op) in [(left, Bin::Mul), (right, Bin::Sub)] {
+                let v = m.bin(b, op, sum, x);
+                let (yes, no) = if holds { (v, x) } else { (x, v) };
+                let result = m.select(b, guard, yes, no);
+                m.store(b, ptr, result);
+                m.terminate(b, Term::Ret);
+                results.push(result);
+            }
+            let values = [0, 1, 2, 3, 0x8000_0000, u32::MAX];
+            let evaluate = |m: &Module| {
+                values.map(|x| results.iter().map(|&v| eval(m, v, x)).collect::<Vec<_>>())
+            };
+            let expected = evaluate(&m);
+            m.optimise(GUARDS | DEAD);
+
+            let chosen = if holds { x } else { one };
+            assert!(matches!(instruction(&m, sum), Op::Bin(Bin::Add, v, _) if *v == chosen));
+            assert!(!live(&m, entry, inner));
+            assert_eq!(evaluate(&m), expected);
+        }
+    }
+
+    #[test]
+    fn guarded_selects_preserve_different_demands_effects_division_and_loop_edges() {
+        for consumer in 0..6 {
+            let mut m = Module::default();
+            let entry = m.new_block();
+            let i32t = m.int(32);
+            let ptr = m.global("varying", i32t, 3);
+            let x = m.load(entry, ptr);
+            let zero = m.i32(0);
+            let one = m.i32(1);
+            let guard = m.cmp(entry, pred::NE, x, zero);
+            let other_guard = m.cmp(entry, pred::SGT, x, one);
+            let inner = m.select(entry, guard, x, one);
+            let sum = m.bin(entry, Bin::Add, inner, one);
+            let result = m.select(entry, guard, sum, x);
+            m.store(entry, ptr, result);
+            let end = match consumer {
+                // Needed where the guard is false too.
+                0 => {
+                    let result = m.select(entry, guard, x, sum);
+                    m.store(entry, ptr, result);
+                    entry
+                }
+                // Needed under another condition.
+                1 => {
+                    let result = m.select(entry, other_guard, sum, x);
+                    m.store(entry, ptr, result);
+                    entry
+                }
+                // Stored as it is.
+                2 => {
+                    m.store(entry, ptr, sum);
+                    entry
+                }
+                // Read by another lane.
+                3 => {
+                    let ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+                    let f = m.function("dx.op.waveReadLaneAt.i32", ty, None, false);
+                    let code = m.i32(117);
+                    let lane = m.call(entry, f, vec![code, sum, zero]);
+                    let result = m.select(entry, guard, lane, x);
+                    m.store(entry, ptr, result);
+                    entry
+                }
+                // A divisor: the guard keeps it from being 0.
+                4 => {
+                    let quotient = m.bin(entry, Bin::UDiv, x, sum);
+                    let result = m.select(entry, guard, quotient, x);
+                    m.store(entry, ptr, result);
+                    entry
+                }
+                // A loop's join.
+                _ => {
+                    let (header, exit) = (m.new_block(), m.new_block());
+                    m.terminate(entry, Term::Br(header));
+                    let p = m.phi(header, i32t);
+                    let next = m.select(header, guard, sum, p);
+                    m.set_phi(p, vec![(sum, entry), (next, header)]);
+                    m.terminate(header, Term::CondBr(other_guard, header, exit));
+                    m.store(exit, ptr, p);
+                    exit
+                }
+            };
+            m.terminate(end, Term::Ret);
+            m.optimise(GUARDS | DEAD);
+            assert!(
+                matches!(instruction(&m, sum), Op::Bin(Bin::Add, v, _) if *v == inner),
+                "consumer {consumer}"
+            );
+            assert!(live(&m, entry, inner), "consumer {consumer}");
+        }
+    }
+
+    /// A divisor guarded by its own select keeps the select even when the
+    /// quotient is only needed under the guard.
+    #[test]
+    fn division_guard_is_kept_and_values_agree() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let i32t = m.int(32);
+        let ptr = m.global("varying", i32t, 3);
+        let x = m.load(b, ptr);
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let guard = m.cmp(b, pred::NE, x, zero);
+        let divisor = m.select(b, guard, x, one);
+        let q = m.bin(b, Bin::UDiv, x, divisor);
+        let result = m.select(b, guard, q, zero);
+        m.store(b, ptr, result);
+        m.terminate(b, Term::Ret);
+        m.optimise(GUARDS | DEAD);
+        assert!(live(&m, b, divisor));
+        for input in [0, 1, 7, u32::MAX] {
+            assert_eq!(eval(&m, result, input), if input == 0 { 0 } else { 1 });
+        }
+    }
+}
+
+/// [`INT_RANGE`] and [`GUARDS`] against an evaluator on random
+/// straight-line integer programs: every stored value is unchanged for
+/// every input tried.
+#[cfg(test)]
+mod vodka_pass_fuzz {
+    use super::*;
+
+    fn eval(m: &Module, v: V, input: &[u32; 2], memo: &mut FxHashMap<u32, u32>) -> u32 {
+        if let Some((_, k)) = m.int_k(v) {
+            return k as u32;
+        }
+        let V::Inst(i) = v else { panic!("value") };
+        if let Some(&r) = memo.get(&i) {
+            return r;
+        }
+        let r = match m.insts[i as usize].op {
+            Op::Load(V::Global(g)) => input[g as usize % 2],
+            Op::Bin(op, a, b) => {
+                let (a, b) = (eval(m, a, input, memo), eval(m, b, input, memo));
+                match op {
+                    Bin::Add => a.wrapping_add(b),
+                    Bin::Sub => a.wrapping_sub(b),
+                    Bin::Mul => a.wrapping_mul(b),
+                    Bin::And => a & b,
+                    Bin::Or => a | b,
+                    Bin::Xor => a ^ b,
+                    Bin::Shl => a.wrapping_shl(b),
+                    Bin::LShr => a.wrapping_shr(b),
+                    _ => panic!("{op:?}"),
+                }
+            }
+            Op::Cmp(p, a, b) => {
+                let (a, b) = (eval(m, a, input, memo), eval(m, b, input, memo));
+                u32::from(match p {
+                    pred::NE => a != b,
+                    pred::IULT => a < b,
+                    pred::IUGT => a > b,
+                    _ => panic!("{p}"),
+                })
+            }
+            Op::Select(c, t, f) => {
+                if eval(m, c, input, memo) & 1 != 0 {
+                    eval(m, t, input, memo)
+                } else {
+                    eval(m, f, input, memo)
+                }
+            }
+            Op::Call(_, ref args) => {
+                let (a, b) = (eval(m, args[1], input, memo), eval(m, args[2], input, memo));
+                if m.int_value(args[0]) == Some(40) { a.min(b) } else { a.max(b) }
+            }
+            ref op => panic!("{op:?}"),
+        };
+        memo.insert(i, r);
+        r
+    }
+
+    fn stored(m: &Module) -> Vec<V> {
+        m.blocks[0]
+            .body
+            .iter()
+            .filter_map(|&i| match m.insts[i as usize].op {
+                Op::Store(_, v) => Some(v),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn random_integer_programs_keep_their_values() {
+        let mut changed_any = 0;
+        for seed in 0..400u64 {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
+            let mut next = move |n: u64| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng % n
+            };
+            let mut m = Module::default();
+            let b = m.new_block();
+            let t = m.int(32);
+            let f_ty = m.func_ty(t, vec![t; 3]);
+            let binary = m.function("dx.op.binary.i32", f_ty, Some(Attr::ReadNone), false);
+            let g0 = m.global("a", t, 3);
+            let g1 = m.global("b", t, 3);
+            let mut vals = vec![m.load(b, g0), m.load(b, g1)];
+            let mut conds = Vec::new();
+            let consts = [0u32, 1, 2, 3, 4, 7, 12, 15, 16, 31, 32, 255, 256, 0xfff0, !3, u32::MAX];
+            for _ in 0..24 {
+                let pick = |n: &mut dyn FnMut(u64) -> u64, vals: &Vec<V>| {
+                    vals[n(vals.len() as u64) as usize]
+                };
+                let a = pick(&mut next, &vals);
+                let k = m.i32(consts[next(consts.len() as u64) as usize]);
+                let b2 = if next(2) == 0 { pick(&mut next, &vals) } else { k };
+                let v = match next(10) {
+                    0 => m.bin(b, Bin::Add, a, b2),
+                    1 => m.bin(b, Bin::And, a, k),
+                    2 => m.bin(b, Bin::Mul, a, b2),
+                    3 => {
+                        let s = m.i32(next(6) as u32);
+                        m.bin(b, if next(2) == 0 { Bin::Shl } else { Bin::LShr }, a, s)
+                    }
+                    4 => m.bin(b, Bin::Or, a, b2),
+                    5 => {
+                        let code = m.i32(if next(2) == 0 { 40 } else { 39 });
+                        m.call(b, binary, vec![code, a, b2])
+                    }
+                    6 => {
+                        let c = m.cmp(b, [pred::NE, pred::IULT, pred::IUGT][next(3) as usize], a, b2);
+                        conds.push(c);
+                        continue;
+                    }
+                    7 => {
+                        let sum = m.bin(b, Bin::Add, a, b2);
+                        let c = m.cmp(b, pred::IULT, sum, a);
+                        conds.push(c);
+                        sum
+                    }
+                    _ if !conds.is_empty() => {
+                        let c = conds[next(conds.len() as u64) as usize];
+                        m.select(b, c, a, b2)
+                    }
+                    _ => m.bin(b, Bin::Sub, a, b2),
+                };
+                vals.push(v);
+            }
+            for _ in 0..4 {
+                let v = vals[2 + next(vals.len() as u64 - 2) as usize];
+                m.store(b, g0, v);
+            }
+            m.terminate(b, Term::Ret);
+            let inputs: Vec<[u32; 2]> = (0..64)
+                .map(|_| {
+                    let pick = |x: u64| match x % 4 {
+                        0 => consts[(x / 4) as usize % consts.len()],
+                        1 => (x >> 3) as u32 & 0xff,
+                        _ => (x >> 5) as u32,
+                    };
+                    [pick(next(1 << 40)), pick(next(1 << 40))]
+                })
+                .collect();
+            let run = |m: &Module| -> Vec<Vec<u32>> {
+                inputs
+                    .iter()
+                    .map(|inp| {
+                        let mut memo = FxHashMap::default();
+                        stored(m).iter().map(|&v| eval(m, v, inp, &mut memo)).collect()
+                    })
+                    .collect()
+            };
+            let before = run(&m);
+            let size = m.blocks[b].body.len();
+            m.optimise(FOLD | INT_RANGE | GUARDS | DEAD);
+            if m.blocks[b].body.len() != size {
+                changed_any += 1;
+            }
+            assert_eq!(before, run(&m), "seed {seed}");
+        }
+        assert!(changed_any > 0);
     }
 }
