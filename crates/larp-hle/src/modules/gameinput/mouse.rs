@@ -3393,9 +3393,76 @@ const WHEEL_CURSOR_COUNTS: f32 = 220.0;
 /// Inside this share of the rim the pointer selects nothing new (the stick stays centred).
 const WHEEL_CURSOR_DEADZONE: f32 = 0.35;
 
-fn wheel_cursor_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_WHEEL_CURSOR").map_or(true, |v| v.trim() != "0"))
+/// How the mouse picks in the weapon / item wheel (`LARP_WHEEL_MODE`): `scroll` (the
+/// default: the scroll wheel steps the highlight a slot a notch, left click picks it),
+/// `pointer` (the mouse moves a pointer from the centre) or `stick` (the mouse is a
+/// speed-driven stick, as before; also `LARP_WHEEL_CURSOR=0`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WheelMode {
+    Scroll,
+    Pointer,
+    Stick,
+}
+
+fn wheel_mode() -> WheelMode {
+    static MODE: std::sync::OnceLock<WheelMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        if std::env::var("LARP_WHEEL_CURSOR").is_ok_and(|v| v.trim() == "0") {
+            return WheelMode::Stick;
+        }
+        match std::env::var("LARP_WHEEL_MODE").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Ok("pointer") => WheelMode::Pointer,
+            Ok("stick") => WheelMode::Stick,
+            _ => WheelMode::Scroll,
+        }
+    })
+}
+
+/// Slots around the wheel the scroll steps through (`LARP_WHEEL_SLOTS`, 3 to 16; 8).
+fn wheel_slots() -> i32 {
+    static SLOTS: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *SLOTS.get_or_init(|| {
+        std::env::var("LARP_WHEEL_SLOTS").ok().and_then(|v| v.trim().parse().ok()).filter(|n| (3..=16).contains(n)).unwrap_or(8)
+    })
+}
+
+/// The slot the scroll has highlighted while the wheel is open (`None`: none yet,
+/// the stick stays centred and the title keeps its own highlight).
+static WHEEL_SLOT: Mutex<Option<i32>> = Mutex::new(None);
+
+/// One poll's scroll in the wheel: a notch down steps clockwise, up anticlockwise; the
+/// first notch highlights the top slot. Returns the new slot.
+fn wheel_slot_step(slot: Option<i32>, notch: i32, slots: i32) -> Option<i32> {
+    if notch == 0 {
+        return slot;
+    }
+    let step = if notch < 0 { 1 } else { -1 };
+    Some(slot.map_or(0, |s| (s + step).rem_euclid(slots)))
+}
+
+/// The stick that points at `slot` of `slots` (slot 0 straight up, then clockwise).
+fn wheel_slot_stick(slot: Option<i32>, slots: i32) -> (f32, f32) {
+    let Some(s) = slot else {
+        return (0.0, 0.0);
+    };
+    let angle = s as f32 * std::f32::consts::TAU / slots as f32;
+    (angle.sin(), angle.cos())
+}
+
+/// Left click picks in the wheel: a click while the wheel key is held lets go of the
+/// wheel's button (LB) for the title, which picks the highlighted slot as when the
+/// key is released, until the key really is released. `(picked, left_was_down)`.
+static WHEEL_PICK: Mutex<(bool, bool)> = Mutex::new((false, false));
+
+/// One poll of [`WHEEL_PICK`]: true while LB is to be held back.
+fn wheel_pick_step(state: &mut (bool, bool), wheel_open: bool, left: bool, lb_held: bool) -> bool {
+    if !lb_held {
+        state.0 = false;
+    } else if wheel_open && left && !state.1 {
+        state.0 = true;
+    }
+    state.1 = left;
+    state.0
 }
 
 /// One poll of the wheel pointer: `pos` moved by the mouse counts and held inside the
@@ -3656,10 +3723,25 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
 
     let wheel = wheel_press();
-    if wheel > 0 {
+    let scroll_wheel = wheel_open && !rs_mouse_held && wheel_mode() == WheelMode::Scroll;
+    if scroll_wheel {
+        let mut slot = WHEEL_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = wheel_slot_step(*slot, wheel, wheel_slots());
+    } else if wheel > 0 {
         buttons |= LEFT;
     } else if wheel < 0 {
         buttons |= RIGHT;
+    }
+    // Local: left click picks in the wheel (scroll mode).
+    let wheel_picked = wheel_mode() == WheelMode::Scroll
+        && wheel_pick_step(
+            &mut WHEEL_PICK.lock().unwrap_or_else(|e| e.into_inner()),
+            wheel_open,
+            mb & MB_LEFT != 0,
+            buttons & LEFT_SHOULDER != 0,
+        );
+    if wheel_picked {
+        buttons &= !LEFT_SHOULDER;
     }
 
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
@@ -3670,6 +3752,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
     let mut right_trigger =
         trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
+    if (scroll_wheel || wheel_picked) && mb & MB_LEFT != 0 {
+        right_trigger = 0.0;
+    }
     let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
     let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
     if driving {
@@ -3813,7 +3898,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
         // On the map with `LARP_MAP_MOUSE=wheel` the mouse moves nothing.
         (0.0, 0.0)
-    } else if wheel_open && !rs_mouse_held && wheel_cursor_enabled() {
+    } else if scroll_wheel {
+        wheel_slot_stick(*WHEEL_SLOT.lock().unwrap_or_else(|e| e.into_inner()), wheel_slots())
+    } else if wheel_open && !rs_mouse_held && wheel_mode() == WheelMode::Pointer {
         let mut c = WHEEL_CURSOR.lock().unwrap_or_else(|e| e.into_inner());
         let (pos, stick) = wheel_cursor_step(c.unwrap_or((0.0, 0.0)), dx, dy, sens, invert_y);
         *c = Some(pos);
@@ -3823,6 +3910,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
     if !wheel_open {
         *WHEEL_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *WHEEL_SLOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
@@ -3855,6 +3943,34 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wheel_scroll_steps_slots_around_and_back() {
+        let s = super::wheel_slot_step(None, -120, 8);
+        assert_eq!(s, Some(0));
+        let s = super::wheel_slot_step(s, -120, 8);
+        assert_eq!(s, Some(1));
+        let s = super::wheel_slot_step(s, 120, 8);
+        let s = super::wheel_slot_step(s, 120, 8);
+        assert_eq!(s, Some(7));
+        assert_eq!(super::wheel_slot_step(s, 0, 8), Some(7));
+        let (x, y) = super::wheel_slot_stick(Some(2), 8);
+        assert!((x - 1.0).abs() < 1e-5 && y.abs() < 1e-5, "slot 2 of 8 points right");
+        assert_eq!(super::wheel_slot_stick(None, 8), (0.0, 0.0));
+    }
+
+    #[test]
+    fn wheel_left_click_lets_go_of_lb_until_the_key_is_released() {
+        let mut st = (false, false);
+        assert!(!super::wheel_pick_step(&mut st, true, false, true));
+        assert!(super::wheel_pick_step(&mut st, true, true, true), "click picks");
+        assert!(super::wheel_pick_step(&mut st, false, true, true), "wheel closed, key still held: LB stays let go");
+        assert!(super::wheel_pick_step(&mut st, false, false, true));
+        assert!(!super::wheel_pick_step(&mut st, false, false, false), "key released: reset");
+        // A click already held when the wheel opens does not pick.
+        let mut st = (false, true);
+        assert!(!super::wheel_pick_step(&mut st, true, true, true));
+    }
+
     #[test]
     fn wheel_cursor_holds_its_slot_when_the_mouse_stops() {
         // 150 counts right at sensitivity 1: past the deadzone, full stick right.
