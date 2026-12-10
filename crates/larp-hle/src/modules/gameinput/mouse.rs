@@ -3381,6 +3381,40 @@ struct DragSticks {
 
 static DRAG: Mutex<DragSticks> = Mutex::new(DragSticks { left: None, right: None });
 
+/// Local: while the weapon / item wheel is open, the mouse moves a pointer from the
+/// wheel's centre instead of a speed-driven stick, so the highlighted slot follows
+/// where the mouse went and stays when it stops (as a held pad stick does); releasing
+/// the wheel key picks it. `None` while the wheel is closed. `LARP_WHEEL_CURSOR=0`
+/// keeps the old speed stick.
+static WHEEL_CURSOR: Mutex<Option<(f32, f32)>> = Mutex::new(None);
+
+/// Mouse counts (at `sensitivity = 1.0`) from the wheel's centre to its rim.
+const WHEEL_CURSOR_COUNTS: f32 = 220.0;
+/// Inside this share of the rim the pointer selects nothing new (the stick stays centred).
+const WHEEL_CURSOR_DEADZONE: f32 = 0.35;
+
+fn wheel_cursor_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_WHEEL_CURSOR").map_or(true, |v| v.trim() != "0"))
+}
+
+/// One poll of the wheel pointer: `pos` moved by the mouse counts and held inside the
+/// rim (so turning back swings straight across instead of winding down a long way out),
+/// and the stick it gives: centred inside the deadzone, else full deflection toward it.
+fn wheel_cursor_step(pos: (f32, f32), dx: f32, dy: f32, sens: f32, invert_y: bool) -> ((f32, f32), (f32, f32)) {
+    let scale = sens.max(0.05) / WHEEL_CURSOR_COUNTS;
+    let y_sign = if invert_y { 1.0 } else { -1.0 };
+    let (mut x, mut y) = (pos.0 + dx * scale, pos.1 + dy * y_sign * scale);
+    let len = x.hypot(y);
+    if len > 1.0 {
+        x /= len;
+        y /= len;
+    }
+    let len = len.min(1.0);
+    let stick = if len < WHEEL_CURSOR_DEADZONE { (0.0, 0.0) } else { (x / len, y / len) };
+    ((x, y), stick)
+}
+
 /// The stick's place after `dx`, `dy` mouse counts: `range` counts make a
 /// full stick, mouse up is stick up (unless `invert_y`), and it stays inside
 /// the unit circle, so circling the mouse turns the stick round its rim.
@@ -3779,9 +3813,17 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
         // On the map with `LARP_MAP_MOUSE=wheel` the mouse moves nothing.
         (0.0, 0.0)
+    } else if wheel_open && !rs_mouse_held && wheel_cursor_enabled() {
+        let mut c = WHEEL_CURSOR.lock().unwrap_or_else(|e| e.into_inner());
+        let (pos, stick) = wheel_cursor_step(c.unwrap_or((0.0, 0.0)), dx, dy, sens, invert_y);
+        *c = Some(pos);
+        stick
     } else {
         smooth_mouse_stick(dx, dy, sens, invert_y)
     };
+    if !wheel_open {
+        *WHEEL_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 
     // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
     // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
@@ -3813,6 +3855,30 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wheel_cursor_holds_its_slot_when_the_mouse_stops() {
+        // 150 counts right at sensitivity 1: past the deadzone, full stick right.
+        let (pos, stick) = super::wheel_cursor_step((0.0, 0.0), 150.0, 0.0, 1.0, false);
+        assert_eq!(stick, (1.0, 0.0));
+        // No motion: the same slot, not a stick snapping back to the centre.
+        let (_, still) = super::wheel_cursor_step(pos, 0.0, 0.0, 1.0, false);
+        assert_eq!(still, (1.0, 0.0));
+    }
+
+    #[test]
+    fn wheel_cursor_small_moves_stay_centred_and_the_rim_bounds_it() {
+        let (_, stick) = super::wheel_cursor_step((0.0, 0.0), 30.0, 0.0, 1.0, false);
+        assert_eq!(stick, (0.0, 0.0));
+        // Far past the rim, then back left: it swings across at once, not after winding back.
+        let (pos, _) = super::wheel_cursor_step((0.0, 0.0), 5000.0, 0.0, 1.0, false);
+        assert!((pos.0 - 1.0).abs() < 1e-6);
+        let (_, stick) = super::wheel_cursor_step(pos, -440.0, 0.0, 1.0, false);
+        assert_eq!(stick, (-1.0, 0.0));
+        // Mouse up is stick up (positive y) unless inverted.
+        let (_, up) = super::wheel_cursor_step((0.0, 0.0), 0.0, -200.0, 1.0, false);
+        assert!(up.1 > 0.99);
+    }
+
     use super::*;
 
     static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
