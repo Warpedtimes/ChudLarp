@@ -83,3 +83,10 @@ inherits = "release"
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"
+
+# Local (12-10): the play build. Fat LTO over every crate in one codegen unit;
+# VODKA measured fat LTO + PGO at +29% median fps and half the CPU prep.
+[profile.fast]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
