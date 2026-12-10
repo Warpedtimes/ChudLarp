@@ -198,6 +198,8 @@ pub fn loop_report() -> bool {
 ///   change a value, and integer cast chains (`LARP_SHADER_OPT_INT_RANGE`).
 ///   512 a select whose every use needs only one side's lanes gives that
 ///   side (`LARP_SHADER_OPT_GUARDS`).
+///   1024 native bitfield extracts and lane-mask bit counts
+///   (`LARP_SHADER_OPT_IDIOMS`).
 ///
 /// Unset, the default set is every pass but those in
 /// `bitcode::opt::DEFAULT_OFF`. Then each pass named in
@@ -221,6 +223,7 @@ pub fn shader_opt() -> u32 {
 pub const OPT_SWITCHES: &[(&str, u32)] = &[
     ("LARP_SHADER_OPT_INT_RANGE", bitcode::opt::INT_RANGE),
     ("LARP_SHADER_OPT_GUARDS", bitcode::opt::GUARDS),
+    ("LARP_SHADER_OPT_IDIOMS", bitcode::opt::IDIOMS),
 ];
 
 /// `passes` with `bit` set or cleared by a pass's own switch's value.
