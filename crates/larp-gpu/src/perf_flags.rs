@@ -73,10 +73,42 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+/// `LARP_COALESCE_PRELUDES` (VODKA's command-list coalescing, a7bcea2):
+/// the waits recorded again and the card fills ahead of the title lists of
+/// one submission share one list per stretch between title lists sent.
+/// Off unless set to `1` / `on` / `true` (unlike the flags above).
+pub(crate) fn coalesce_preludes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var_os("LARP_COALESCE_PRELUDES").as_deref());
+        tracing::info!(on, "perf: coalesced submission preludes (LARP_COALESCE_PRELUDES)");
+        on
+    })
+}
+
+/// Whether an opt-in flag's value turns it on: `1`, `on` or `true`.
+fn opt_in(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
+    use super::{flag_on, opt_in};
     use std::ffi::OsStr;
+
+    #[test]
+    fn opt_in_flags_stay_off_unless_turned_on() {
+        assert!(!opt_in(None));
+        for v in ["", "0", "off", "yes", "2"] {
+            assert!(!opt_in(Some(OsStr::new(v))), "{v:?} should leave it off");
+        }
+        for v in ["1", " 1 ", "on", "ON", "true", "True\r\n"] {
+            assert!(opt_in(Some(OsStr::new(v))), "{v:?} should turn it on");
+        }
+    }
 
     #[test]
     fn unset_or_other_values_leave_the_optimization_on() {
