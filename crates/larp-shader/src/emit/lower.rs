@@ -5479,7 +5479,8 @@ impl<'a> Lower<'a> {
     /// zero, f32 denormals read as zero (they round to a zero either way); an overflow is
     /// the largest half; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
-        if !rtz {
+        // Native SM 6.2 `fptrunc` (#3656) first where the host has it; else #3459's round_ne path.
+        if !rtz && !host_uses_native_f16() {
             return self.f16_bits_nearest(f);
         }
         let c = self.cur;
