@@ -3393,10 +3393,11 @@ const WHEEL_CURSOR_COUNTS: f32 = 220.0;
 /// Inside this share of the rim the pointer selects nothing new (the stick stays centred).
 const WHEEL_CURSOR_DEADZONE: f32 = 0.35;
 
-/// How the mouse picks in the weapon / item wheel (`LARP_WHEEL_MODE`): `scroll` (the
-/// default: the scroll wheel steps the highlight a slot a notch, left click picks it),
-/// `pointer` (the mouse moves a pointer from the centre) or `stick` (the mouse is a
-/// speed-driven stick, as before; also `LARP_WHEEL_CURSOR=0`).
+/// How the mouse works the weapon / item wheel (`LARP_WHEEL_MODE`): `scroll` (the
+/// default: the mouse moves a pointer from the centre to pick a slot, the scroll wheel
+/// cycles the options inside it as the left / right buttons do there, left click
+/// picks), `pointer` (the pointer alone; the buttons and scroll as outside the wheel) or
+/// `stick` (the mouse is a speed-driven stick, as before; also `LARP_WHEEL_CURSOR=0`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum WheelMode {
     Scroll,
@@ -3418,35 +3419,14 @@ fn wheel_mode() -> WheelMode {
     })
 }
 
-/// Slots around the wheel the scroll steps through (`LARP_WHEEL_SLOTS`, 3 to 16; 8).
-fn wheel_slots() -> i32 {
-    static SLOTS: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-    *SLOTS.get_or_init(|| {
-        std::env::var("LARP_WHEEL_SLOTS").ok().and_then(|v| v.trim().parse().ok()).filter(|n| (3..=16).contains(n)).unwrap_or(8)
-    })
-}
-
-/// The slot the scroll has highlighted while the wheel is open (`None`: none yet,
-/// the stick stays centred and the title keeps its own highlight).
-static WHEEL_SLOT: Mutex<Option<i32>> = Mutex::new(None);
-
-/// One poll's scroll in the wheel: a notch down steps clockwise, up anticlockwise; the
-/// first notch highlights the top slot. Returns the new slot.
-fn wheel_slot_step(slot: Option<i32>, notch: i32, slots: i32) -> Option<i32> {
+/// Which trigger a wheel notch presses in the wheel: `Some(true)` the right trigger (what
+/// the left button presses there), `Some(false)` the left; up is the left button's unless
+/// `wheel_invert`.
+fn wheel_scroll_trigger(notch: i32, invert: bool) -> Option<bool> {
     if notch == 0 {
-        return slot;
+        return None;
     }
-    let step = if notch < 0 { 1 } else { -1 };
-    Some(slot.map_or(0, |s| (s + step).rem_euclid(slots)))
-}
-
-/// The stick that points at `slot` of `slots` (slot 0 straight up, then clockwise).
-fn wheel_slot_stick(slot: Option<i32>, slots: i32) -> (f32, f32) {
-    let Some(s) = slot else {
-        return (0.0, 0.0);
-    };
-    let angle = s as f32 * std::f32::consts::TAU / slots as f32;
-    (angle.sin(), angle.cos())
+    Some((notch > 0) != invert)
 }
 
 /// Left click picks in the wheel: a click while the wheel key is held lets go of the
@@ -3725,8 +3705,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let wheel = wheel_press();
     let scroll_wheel = wheel_open && !rs_mouse_held && wheel_mode() == WheelMode::Scroll;
     if scroll_wheel {
-        let mut slot = WHEEL_SLOT.lock().unwrap_or_else(|e| e.into_inner());
-        *slot = wheel_slot_step(*slot, wheel, wheel_slots());
+        // In the wheel the scroll cycles a slot's options (below, as the triggers).
     } else if wheel > 0 {
         buttons |= LEFT;
     } else if wheel < 0 {
@@ -3754,6 +3733,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
     if (scroll_wheel || wheel_picked) && mb & MB_LEFT != 0 {
         right_trigger = 0.0;
+    }
+    // Local: in the wheel, a notch up is the left button's press there (its right
+    // trigger: the option to the left), a notch down the right button's (left trigger).
+    if scroll_wheel {
+        match wheel_scroll_trigger(wheel, wheel_invert()) {
+            Some(true) => right_trigger = 1.0,
+            Some(false) => left_trigger = 1.0,
+            None => {}
+        }
     }
     let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
     let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
@@ -3898,9 +3886,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
         // On the map with `LARP_MAP_MOUSE=wheel` the mouse moves nothing.
         (0.0, 0.0)
-    } else if scroll_wheel {
-        wheel_slot_stick(*WHEEL_SLOT.lock().unwrap_or_else(|e| e.into_inner()), wheel_slots())
-    } else if wheel_open && !rs_mouse_held && wheel_mode() == WheelMode::Pointer {
+    } else if wheel_open && !rs_mouse_held && matches!(wheel_mode(), WheelMode::Pointer | WheelMode::Scroll) {
         let mut c = WHEEL_CURSOR.lock().unwrap_or_else(|e| e.into_inner());
         let (pos, stick) = wheel_cursor_step(c.unwrap_or((0.0, 0.0)), dx, dy, sens, invert_y);
         *c = Some(pos);
@@ -3910,7 +3896,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
     if !wheel_open {
         *WHEEL_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *WHEEL_SLOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
@@ -3944,18 +3929,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn wheel_scroll_steps_slots_around_and_back() {
-        let s = super::wheel_slot_step(None, -120, 8);
-        assert_eq!(s, Some(0));
-        let s = super::wheel_slot_step(s, -120, 8);
-        assert_eq!(s, Some(1));
-        let s = super::wheel_slot_step(s, 120, 8);
-        let s = super::wheel_slot_step(s, 120, 8);
-        assert_eq!(s, Some(7));
-        assert_eq!(super::wheel_slot_step(s, 0, 8), Some(7));
-        let (x, y) = super::wheel_slot_stick(Some(2), 8);
-        assert!((x - 1.0).abs() < 1e-5 && y.abs() < 1e-5, "slot 2 of 8 points right");
-        assert_eq!(super::wheel_slot_stick(None, 8), (0.0, 0.0));
+    fn wheel_scroll_presses_the_buttons_triggers_one_a_notch() {
+        assert_eq!(super::wheel_scroll_trigger(120, false), Some(true), "up: left button's (RT)");
+        assert_eq!(super::wheel_scroll_trigger(-120, false), Some(false), "down: right button's (LT)");
+        assert_eq!(super::wheel_scroll_trigger(120, true), Some(false));
+        assert_eq!(super::wheel_scroll_trigger(0, false), None);
     }
 
     #[test]
