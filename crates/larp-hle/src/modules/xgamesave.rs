@@ -964,6 +964,36 @@ extern "system" fn read_result(
     put(count, blobs as u32)
 }
 
+/// Local (`LARP_SAVE_TRACE=1`): logs which of the title's code asks for a save, as
+/// `module+rva` return addresses, to find what a quick-save key should call.
+fn save_trace(what: &str, name: &str) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("LARP_SAVE_TRACE").is_ok_and(|v| v.trim() == "1")) {
+        return;
+    }
+    let mut frames = [std::ptr::null_mut(); 40];
+    // SAFETY: fills at most `frames.len()` return addresses.
+    let n = unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(
+            1,
+            frames.len() as u32,
+            frames.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    let chain: Vec<_> = frames[..usize::from(n)].iter().map(|&f| larp_loader::locate(f as usize)).collect();
+    let thread = std::thread::current();
+    tracing::warn!(
+        what,
+        container = name,
+        thread = thread.name().unwrap_or("?"),
+        // SAFETY: no arguments.
+        tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+        callers = chain.join(" < "),
+        "save trace"
+    );
+}
+
 extern "system" fn create_update(
     _: This,
     container: *const Container,
@@ -973,6 +1003,7 @@ extern "system" fn create_update(
     let Some(c) = get(container) else {
         return E_INVALIDARG;
     };
+    save_trace("create_update", &c.name);
     put(
         out,
         give(Update {
@@ -1026,6 +1057,10 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
+    if let Some(u) = get(update) {
+        let blobs: Vec<_> = u.changes.iter().map(|(n, d)| format!("{n}:{}", d.as_ref().map_or(0, Vec::len))).collect();
+        save_trace(&format!("submit {}", blobs.join(",")), &u.name);
+    }
     let hr = get(update).map_or(E_INVALIDARG, Update::submit);
     xasync::finished(block, (&raw const SUBMIT).cast(), hr)
 }
