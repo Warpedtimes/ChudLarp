@@ -197,6 +197,132 @@ pub(crate) struct Queued {
     pieces: u32,
 }
 
+/// Destination block size for coalescing: one staging cut covers this
+/// span of the card buffer, so overlapping/touching announcements (and,
+/// with a gap allowance, near ones) become one copy per dirty interval
+/// instead of one copy per announcement (~9,762 queued copies/frame in
+/// ~143 destination blocks, r3 census 2026-12-08).
+const COALESCE_BLOCK: u64 = 512 << 10;
+
+/// `LARP_HEAP_COALESCE_GAP`: unset/`off` = legacy one copy per
+/// announcement; a number = coalesce into destination blocks, merging
+/// dirty intervals whose gap is at most that many bytes. Gap 0 merges
+/// only overlapping/touching intervals: the destination union and the
+/// last-writer bytes are exactly the announced ones, so the picture is
+/// untouched by construction. Gap > 0 also copies the gap bytes (taken
+/// from title memory at merge time, never across a card's-own range):
+/// fewer copies, but a gap the card alone wrote outside the card's-own
+/// ranges would be overwritten -- a flagged picture risk, measured as
+/// its own arm, not a default.
+fn coalesce_gap() -> Option<u64> {
+    static GAP: OnceLock<Option<u64>> = OnceLock::new();
+    *GAP.get_or_init(|| {
+        let v = std::env::var("LARP_HEAP_COALESCE_GAP").ok()?;
+        let v = v.trim();
+        if v.is_empty() || v.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        match v.parse::<u64>() {
+            Ok(gap) if gap <= 65536 => {
+                tracing::info!(
+                    "parakeet: LARP_HEAP_COALESCE_GAP={gap}, fed-heap copies coalesced into {COALESCE_BLOCK}-byte destination blocks (gap {gap} bytes; 0 = exact announced union only)"
+                );
+                Some(gap)
+            }
+            _ => None,
+        }
+    })
+}
+
+/// `LARP_COALESCE_FAST=1`: the coalescing bookkeeping without the
+/// per-piece linear scans -- a slot table indexed by destination block
+/// instead of searching the block list for every announcement piece
+/// (~11,600 pieces/frame against ~143 blocks), and the card's-own
+/// ranges in destination offsets computed once instead of a fresh
+/// allocation per piece. Same blocks, same dirty intervals, same
+/// copies; only the lookup changes.
+fn coalesce_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_COALESCE_FAST").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "parakeet: coalesce fast lookup on (LARP_COALESCE_FAST=1): slot-indexed blocks, cached card's-own ranges"
+            );
+        }
+        on
+    })
+}
+
+/// Since the last frame line, coalescing: announcement pieces taken,
+/// blocks cut, dirty intervals emitted, gap bytes copied.
+static COALESCE_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// One destination block of the current send: a staging cut of
+/// [`COALESCE_BLOCK`] bytes whose layout mirrors the card buffer span
+/// `[start, start + COALESCE_BLOCK)`, and the merged dirty intervals
+/// inside it (destination offsets, sorted, apart by more than the gap).
+struct Block {
+    start: u64,
+    buffer: ID3D12Resource,
+    offset: u64,
+    arena: Option<usize>,
+    data: *mut u8,
+    dirty: Vec<(u64, u64)>,
+}
+
+// SAFETY: a block's mapping is written only under the feed's lock, as
+// the staging arenas are (`crate::staging`); D3D12 objects are
+// free-threaded.
+unsafe impl Send for Block {}
+
+/// Plans merging `[s, e)` into sorted disjoint `dirty` intervals with a
+/// gap allowance: returns `(lo, hi, merged, gaps)` where `dirty[lo..hi]`
+/// is replaced by `merged`, and `gaps` are the non-dirty spans inside
+/// `merged` that a merged copy would also write (to be filled first).
+/// A gap that meets a `blocked` span (the card's own ranges, in
+/// destination offsets) is never merged across.
+fn plan_merge(
+    dirty: &[(u64, u64)],
+    s: u64,
+    e: u64,
+    gap: u64,
+    blocked: &[(u64, u64)],
+) -> (usize, usize, (u64, u64), Vec<(u64, u64)>) {
+    let gap_blocked = |a: u64, b: u64| blocked.iter().any(|&(x, y)| x < b && a < y);
+    // First interval that could merge: its end is within `gap` before s,
+    // or it overlaps/touches [s, e).
+    let mut lo = dirty.partition_point(|&(_, end)| end.saturating_add(gap) < s);
+    // A blocked gap before s keeps the interval before it out.
+    while lo < dirty.len() && dirty[lo].1 < s && gap_blocked(dirty[lo].1, s) {
+        lo += 1;
+    }
+    let mut merged = (s, e);
+    let mut gaps = Vec::new();
+    let mut hi = lo;
+    while hi < dirty.len() {
+        let (a, b) = dirty[hi];
+        if a > merged.1.saturating_add(gap) {
+            break;
+        }
+        if a > merged.1 && gap_blocked(merged.1, a) {
+            break;
+        }
+        if a > merged.1 {
+            gaps.push((merged.1, a));
+        } else if merged.0 > b {
+            gaps.push((b, merged.0));
+        }
+        merged.0 = merged.0.min(a);
+        merged.1 = merged.1.max(b);
+        hi += 1;
+    }
+    // The interval just before lo may still touch/overlap via a chain
+    // the partition skipped only when gap=0 and it ends before s: then
+    // end+0 < s means it cannot merge. Nothing more to do.
+    (lo, hi, merged, gaps)
+}
+
 /// The card buffer and what it is of.
 struct Heap {
     /// Title memory `[start, end)`: the heap's title buffer.
@@ -204,277 +330,6 @@ struct Heap {
     end: usize,
     /// Its copy, the fed heap (`Shadow::fed`), which holds the card buffer.
     shadow: Arc<Shadow>,
-}
-
-/// Maximum announcement size buffered into cached RAM for coalescing before
-/// upload staging (`heapfeed` small-write coalescer).
-const SMALL_MAX: usize = 4096;
-/// Default maximum byte gap between two small fed-heap writes that may be
-/// bridged (from CPU title memory, only when outside `cards_own`) into a single
-/// sequential staging write and `CopyBufferRegion`.
-const COALESCE_GAP: u64 = 512;
-/// Maximum cached-RAM scratch buffered before forcing a flush to upload staging.
-const SCRATCH_CAP: usize = 4 << 20;
-/// Maximum buffered small writes. `SCRATCH_CAP` bounds the snapshotted payload
-/// bytes, but each announcement also keeps a `SmallWrite` and each flush plan a
-/// `CoalescedBlock` per sparse write, so the count is capped separately: the
-/// metadata peak stays below `MAX_PENDING_WRITES * (16 + 40)` B (~448 KiB on
-/// x64) however small the payload writes are.
-const MAX_PENDING_WRITES: usize = 8192;
-/// Maximum length of a single coalesced upload span (caps both `block_buf` and
-/// per-block upload staging allocation even under sparse 1-byte writes).
-const MAX_SPAN_BYTES: u64 = 256 << 10;
-/// Maximum total gap bytes bridged across one flush batch.
-const MAX_BRIDGED_GAP_BYTES: u64 = 512 << 10;
-
-fn coalesce_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_HEAP_COALESCE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    })
-}
-
-/// Whether a small write of `next` bytes must flush first: the buffered
-/// metadata (write count) or the snapshot scratch (payload bytes) would exceed
-/// its cap. Both are bounded independently of how small the writes are.
-fn pending_over_cap(pending: usize, scratch: usize, next: usize) -> bool {
-    pending >= MAX_PENDING_WRITES || scratch + next > SCRATCH_CAP
-}
-
-/// A snapshotted small fed-heap write buffered in `Feed::scratch`.
-/// Every entry has `len > 0`, so `scratch_off` is strictly monotonically
-/// increasing in chronological capture order across partial flush retries.
-/// At most `MAX_PENDING_WRITES` entries are buffered ([`pending_over_cap`]),
-/// bounding the coalescer's metadata independently of the payload bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SmallWrite {
-    at: u64,
-    scratch_off: u32,
-    len: u32,
-}
-
-/// A coalesced `[start, end)` upload span referencing a contiguous slice
-/// `writes[first..first + count]` inside the sorted `writes` buffer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CoalescedBlock {
-    start: u64,
-    end: u64,
-    first: usize,
-    count: usize,
-    has_overlap: bool,
-}
-
-/// Returns whether `[from, to)` intersects any sorted, disjoint range in `skip`.
-fn intersects_sorted(from: usize, to: usize, skip: &[(usize, usize)]) -> bool {
-    let idx = skip.partition_point(|&(_, end)| end <= from);
-    idx < skip.len() && skip[idx].0 < to
-}
-
-/// Groups `writes` in-place into strictly disjoint coalesced `[start, end)`
-/// blocks appended to `out`.
-///
-/// Strictly overlapping writes (`w.at < last.end`) always merge into the active
-/// block so adjacent emitted blocks never overlap (preserving chronological
-/// last-writer-wins across `copy_runs`). Touching writes merge while the span
-/// stays within `max_span`. Gaps up to `max_gap` merge when `max_gap > 0`, the
-/// title-memory gap `[heap_start + last.end, heap_start + w.at)` does not
-/// intersect `cards_own`, the resulting span stays within `max_span`, and
-/// cumulative bridged gap bytes stay within `max_total_gap` (reserving 25% of
-/// `max_total_gap` for narrow `<= 64` B gaps so high-address pools are not
-/// starved under large `max_gap`).
-fn coalesce_spans_into(
-    writes: &mut [SmallWrite],
-    heap_start: usize,
-    cards_own: &[(usize, usize)],
-    max_gap: u64,
-    max_span: u64,
-    max_total_gap: u64,
-    out: &mut Vec<CoalescedBlock>,
-) {
-    out.clear();
-    if writes.is_empty() {
-        return;
-    }
-    writes.sort_unstable_by_key(|w| (w.at, w.scratch_off));
-    let mut bridged_gap_total: u64 = 0;
-    let large_gap_budget = (max_total_gap * 3) / 4;
-    for (idx, &w) in writes.iter().enumerate() {
-        let w_end = w.at + u64::from(w.len);
-        let merged = if let Some(last) = out.last_mut() {
-            if w.at < last.end {
-                if w_end > last.end {
-                    last.end = w_end;
-                }
-                last.count += 1;
-                last.has_overlap = true;
-                true
-            } else if w.at == last.end {
-                if w_end - last.start <= max_span {
-                    last.end = w_end;
-                    last.count += 1;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                let gap = w.at - last.end;
-                let gap_cap = if gap <= 64 { max_total_gap } else { large_gap_budget };
-                if max_gap > 0
-                    && gap <= max_gap
-                    && w_end - last.start <= max_span
-                    && bridged_gap_total.saturating_add(gap) <= gap_cap
-                {
-                    let gap_from = heap_start.saturating_add(last.end as usize);
-                    let gap_to = heap_start.saturating_add(w.at as usize);
-                    if !intersects_sorted(gap_from, gap_to, cards_own) {
-                        bridged_gap_total += gap;
-                        last.end = w_end;
-                        last.count += 1;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            }
-        } else {
-            false
-        };
-        if !merged {
-            out.push(CoalescedBlock { start: w.at, end: w_end, first: idx, count: 1, has_overlap: false });
-        }
-    }
-    // Split any oversized overlap chain into strictly disjoint `<= max_span`
-    // windows so `block_buf` and upload staging stay bounded while preserving
-    // chronological last-writer-wins semantics across the shared `group`.
-    let cap = max_span.max(1);
-    if out.iter().any(|b| b.end - b.start > cap) {
-        let mut split = Vec::with_capacity(out.len());
-        for b in out.drain(..) {
-            if b.end - b.start <= cap {
-                split.push(b);
-            } else {
-                let mut cur = b.start;
-                while cur < b.end {
-                    let next = cur.saturating_add(cap).min(b.end);
-                    split.push(CoalescedBlock {
-                        start: cur,
-                        end: next,
-                        first: b.first,
-                        count: b.count,
-                        has_overlap: b.has_overlap,
-                    });
-                    cur = next;
-                }
-            }
-        }
-        *out = split;
-    }
-}
-
-/// Assembles the exact bytes for coalesced block `[span_start, span_end)` into
-/// `out`: scans `group` to fill uncovered gaps via `read_gap(heap_offset, dst)`
-/// (only called for gaps verified outside `cards_own`, where title memory is
-/// CPU-owned), then sorts `group` by chronological `scratch_off` and replays
-/// all snapshotted writes clipped to `[span_start, span_end)` so later
-/// overlapping writes win byte-for-byte.
-fn assemble_block(
-    span_start: u64,
-    span_end: u64,
-    group: &mut [SmallWrite],
-    scratch: &[u8],
-    out: &mut Vec<u8>,
-    mut read_gap: impl FnMut(u64, &mut [u8]),
-) {
-    let block_len = (span_end - span_start) as usize;
-    out.resize(block_len, 0);
-    if group.len() > 1 && !group.is_sorted_by_key(|w| w.at) {
-        group.sort_unstable_by_key(|w| w.at);
-    }
-    let mut cursor = span_start;
-    for w in group.iter() {
-        let a = w.at.max(span_start);
-        let b = (w.at + u64::from(w.len)).min(span_end);
-        if a >= b {
-            continue;
-        }
-        if a > cursor {
-            let gap_len = (a - cursor) as usize;
-            let dst_off = (cursor - span_start) as usize;
-            read_gap(cursor, &mut out[dst_off..dst_off + gap_len]);
-        }
-        if b > cursor {
-            cursor = b;
-        }
-    }
-    if cursor < span_end {
-        let gap_len = (span_end - cursor) as usize;
-        let dst_off = (cursor - span_start) as usize;
-        read_gap(cursor, &mut out[dst_off..dst_off + gap_len]);
-    }
-    if group.len() > 1 {
-        group.sort_unstable_by_key(|w| w.scratch_off);
-    }
-    for w in group.iter() {
-        let a = w.at.max(span_start);
-        let b = (w.at + u64::from(w.len)).min(span_end);
-        if a >= b {
-            continue;
-        }
-        let dst_off = (a - span_start) as usize;
-        let trim = (a - w.at) as usize;
-        let len = (b - a) as usize;
-        let src_off = w.scratch_off as usize + trim;
-        out[dst_off..dst_off + len].copy_from_slice(&scratch[src_off..src_off + len]);
-    }
-}
-
-/// Compacts `scratch` in-place to retain only the bytes referenced by `pending`,
-/// preserving chronological `scratch_off` ordering.
-fn compact_pending_writes(pending: &mut [SmallWrite], scratch: &mut Vec<u8>) {
-    if pending.is_empty() {
-        scratch.clear();
-        return;
-    }
-    pending.sort_unstable_by_key(|w| w.scratch_off);
-    let mut new_off = 0usize;
-    for w in pending.iter_mut() {
-        let old_off = w.scratch_off as usize;
-        let len = w.len as usize;
-        if old_off != new_off {
-            scratch.copy_within(old_off..old_off + len, new_off);
-        }
-        w.scratch_off = new_off as u32;
-        new_off += len;
-    }
-    scratch.truncate(new_off);
-}
-
-/// Returns whether a direct write `[rel_from, rel_to)` intersects any buffered
-/// small write or lies within `pad` bytes of one (which could be bridged during
-/// coalescing). `[min_at, max_end)` is the bounding envelope of `pending`.
-fn pending_conflicts(
-    pending: &[SmallWrite],
-    min_at: u64,
-    max_end: u64,
-    rel_from: u64,
-    rel_to: u64,
-    pad: u64,
-) -> bool {
-    let lo = rel_from.saturating_sub(pad);
-    let hi = rel_to.saturating_add(pad);
-    if lo >= max_end || hi <= min_at {
-        return false;
-    }
-    pending.iter().any(|w| w.at < hi && w.at + u64::from(w.len) > lo)
-}
-
-/// Keeps only the un-flushed tail of `writes` starting at `first_unflushed`.
-fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first_unflushed: usize) {
-    writes.drain(..first_unflushed);
 }
 
 /// What the feed holds, under one lock: an announcement takes its bytes and
@@ -489,12 +344,17 @@ fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first_unflushed: usize)
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
-    pending_small: Vec<SmallWrite>,
-    pending_min_at: u64,
-    pending_max_end: u64,
-    coalesced_blocks: Vec<CoalescedBlock>,
-    scratch: Vec<u8>,
-    block_buf: Vec<u8>,
+    /// Coalescing blocks for the current send ([`coalesce_gap`]): one
+    /// staging cut per destination block, announced bytes written at
+    /// their destination offset inside it, dirty intervals merged.
+    blocks: Vec<Block>,
+    /// With [`coalesce_fast`]: destination block number
+    /// (`start / COALESCE_BLOCK`) to its index in `blocks`, cleared at
+    /// each drain. Empty on the legacy lookup path.
+    block_slots: Vec<Option<usize>>,
+    /// With [`coalesce_fast`]: the card's-own ranges in destination
+    /// offsets for heap start `.0`, recomputed when either changes.
+    blocked_cache: Option<(usize, Vec<(u64, u64)>)>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -515,12 +375,9 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
-    pending_small: Vec::new(),
-    pending_min_at: u64::MAX,
-    pending_max_end: 0,
-    coalesced_blocks: Vec::new(),
-    scratch: Vec::new(),
-    block_buf: Vec::new(),
+    blocks: Vec::new(),
+    block_slots: Vec::new(),
+    blocked_cache: None,
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -642,129 +499,6 @@ fn can_coalesce_span(
 }
 
 impl Feed {
-    fn reset_pending_bounds(&mut self) {
-        self.pending_min_at = u64::MAX;
-        self.pending_max_end = 0;
-    }
-
-    fn recompute_pending_bounds(&mut self) {
-        self.reset_pending_bounds();
-        for w in &self.pending_small {
-            self.pending_min_at = self.pending_min_at.min(w.at);
-            self.pending_max_end = self.pending_max_end.max(w.at + u64::from(w.len));
-        }
-    }
-
-    /// Flushes `pending_small` into `self.queued` as coalesced sequential
-    /// upload-staging writes. Returns `Err(want)` if upload staging needs a new
-    /// buffer; remaining blocks stay in `pending_small` to resume on retry.
-    fn flush_pending(&mut self, made: &mut Option<Made>) -> Result<(), Want> {
-        if self.pending_small.is_empty() {
-            return Ok(());
-        }
-        let Some(heap) = &self.heap else {
-            self.pending_small.clear();
-            self.reset_pending_bounds();
-            self.scratch.clear();
-            return Ok(());
-        };
-        let heap_start = heap.start;
-        let check_active = {
-            #[cfg(feature = "diagnostics")]
-            {
-                self.model.is_some()
-            }
-            #[cfg(not(feature = "diagnostics"))]
-            {
-                false
-            }
-        };
-        // Keep gap bridging disabled while `cards_own` is empty (before the first
-        // frame-heap flip registers GPU-written heaps 4 & 5) or when LARP_HEAP_CHECK=1
-        // is active, so CPU-side gap reads can never overwrite GPU-owned ranges.
-        let max_gap = if self.cards_own.is_empty() || check_active { 0 } else { COALESCE_GAP };
-        let mut writes = std::mem::take(&mut self.pending_small);
-        let mut blocks = std::mem::take(&mut self.coalesced_blocks);
-        coalesce_spans_into(
-            &mut writes,
-            heap_start,
-            &self.cards_own,
-            max_gap,
-            MAX_SPAN_BYTES,
-            MAX_BRIDGED_GAP_BYTES,
-            &mut blocks,
-        );
-        for block in &blocks {
-            let block_len = (block.end - block.start) as usize;
-            let Piece { buffer, offset, data, arena } = match self.staging.cut_from(block_len as u64, made) {
-                Ok(p) => p,
-                Err(want) => {
-                    // Keep remaining un-flushed writes in `pending_small` so
-                    // retrying after `want.make()` emits them in exact order.
-                    retain_unflushed_writes(&mut writes, block.first);
-                    self.pending_small = writes;
-                    self.recompute_pending_bounds();
-                    blocks.clear();
-                    self.coalesced_blocks = blocks;
-                    return Err(want);
-                }
-            };
-            let group = &mut writes[block.first..block.first + block.count];
-            if !block.has_overlap {
-                // Non-overlapping writes are already sorted by `w.at`: stream
-                // strictly sequentially into write-combined upload memory.
-                let mut cursor = block.start;
-                for w in group.iter() {
-                    if w.at > cursor {
-                        let gap_len = (w.at - cursor) as usize;
-                        let dst_off = (cursor - block.start) as usize;
-                        // SAFETY: `data` is mapped upload memory of `block_len` bytes,
-                        // written sequentially left-to-right.
-                        take(heap_start + cursor as usize, unsafe { data.add(dst_off) }, gap_len);
-                    }
-                    let dst_off = (w.at - block.start) as usize;
-                    let len = w.len as usize;
-                    // SAFETY: `data` is mapped upload memory of `block_len` bytes,
-                    // written sequentially left-to-right.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(self.scratch.as_ptr().add(w.scratch_off as usize), data.add(dst_off), len);
-                    }
-                    cursor = w.at + u64::from(w.len);
-                }
-            } else {
-                assemble_block(block.start, block.end, group, &self.scratch, &mut self.block_buf, |gap_at, dst| {
-                    take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
-                });
-                // SAFETY: `data` is mapped upload memory of `block_len` bytes,
-                // written sequentially in one burst.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(self.block_buf.as_ptr(), data, block_len);
-                }
-            }
-            self.push_queued(buffer, offset, arena, block.start, block_len as u64);
-        }
-        writes.clear();
-        if writes.capacity() > 65536 {
-            writes.shrink_to(65536);
-        }
-        self.pending_small = writes;
-        self.reset_pending_bounds();
-        blocks.clear();
-        if blocks.capacity() > 65536 {
-            blocks.shrink_to(65536);
-        }
-        self.coalesced_blocks = blocks;
-        self.scratch.clear();
-        if self.scratch.capacity() > SCRATCH_CAP {
-            self.scratch.shrink_to(SCRATCH_CAP / 2);
-        }
-        if self.block_buf.capacity() > MAX_SPAN_BYTES as usize {
-            self.block_buf.clear();
-            self.block_buf.shrink_to(65536);
-        }
-        Ok(())
-    }
-
     /// Appends a queued copy, coalescing with the previous entry when both
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
@@ -792,67 +526,185 @@ impl Feed {
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
-        let byte_len = to - from;
-        debug_assert!(byte_len > 0);
-        if coalesce_on() && byte_len <= SMALL_MAX {
-            if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
-                self.flush_pending(made)?;
-            }
-            let scratch_off = self.scratch.len();
-            self.scratch.resize(scratch_off + byte_len, 0);
-            // SAFETY: `scratch` is normal cached RAM of length `scratch_off + byte_len`.
-            take(from, unsafe { self.scratch.as_mut_ptr().add(scratch_off) }, byte_len);
-            #[cfg(feature = "diagnostics")]
-            if let Some(model) = &mut self.model {
-                model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);
-            }
-            let at = (from - start) as u64;
-            self.pending_min_at = self.pending_min_at.min(at);
-            self.pending_max_end = self.pending_max_end.max(at + byte_len as u64);
-            self.pending_small.push(SmallWrite {
-                at,
-                scratch_off: scratch_off as u32,
-                len: byte_len as u32,
-            });
-            if self.pending_small.len() == 1 {
-                QUEUED.store(true, Ordering::Release);
-            }
-            return Ok(());
-        }
-        // Preserve strict chronological ordering only when the direct large
-        // write overlaps or lies within a bridgeable gap of buffered writes.
-        let rel_from = (from - start) as u64;
-        let rel_to = (to - start) as u64;
-        let pad = if self.cards_own.is_empty() { 0 } else { COALESCE_GAP };
-        if !self.pending_small.is_empty()
-            && pending_conflicts(
-                &self.pending_small,
-                self.pending_min_at,
-                self.pending_max_end,
-                rel_from,
-                rel_to,
-                pad,
-            )
+        if self.heap.is_some()
+            && let Some(gap) = coalesce_gap()
         {
-            self.flush_pending(made)?;
+            return self.queue_coalesced(start, from, to, gap, made);
         }
-        let len = byte_len as u64;
+        let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
         if let Some(model) = &mut self.model {
             let beside = &mut model[from - start..to - start];
-            take(from, beside.as_mut_ptr(), byte_len);
-            // SAFETY: `data` is mapped upload memory of `byte_len` bytes,
+            take(from, beside.as_mut_ptr(), to - from);
+            // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
-            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, byte_len) };
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
             self.push_queued(buffer, offset, arena, (from - start) as u64, len);
             return Ok(());
         }
-        take(from, data, byte_len);
+        take(from, data, to - from);
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
+    }
+}
+
+impl Feed {
+    /// Coalescing path of [`Feed::queue`]: title bytes `[from, to)` are
+    /// written into destination blocks at their card-buffer offset, so
+    /// overlapping announcements overwrite in staging (last writer wins,
+    /// as queued copies in order would) and the send emits one copy per
+    /// merged dirty interval. Blocks for the whole piece are cut first:
+    /// `Err` leaves only empty blocks behind, nothing taken, so the
+    /// caller's retry redoes the piece whole.
+    fn queue_coalesced(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        gap: u64,
+        made: &mut Option<Made>,
+    ) -> Result<(), Want> {
+        let (dest_from, dest_to) = ((from - start) as u64, (to - start) as u64);
+        // Cut every block this piece touches first.
+        let fast = coalesce_fast();
+        let mut at = dest_from;
+        while at < dest_to {
+            let block_start = at / COALESCE_BLOCK * COALESCE_BLOCK;
+            let slot = (block_start / COALESCE_BLOCK) as usize;
+            let known = if fast {
+                self.block_slots.get(slot).is_some_and(|s| s.is_some())
+            } else {
+                self.blocks.iter().any(|b| b.start == block_start)
+            };
+            if !known {
+                let Piece { buffer, offset, data, arena } =
+                    self.staging.cut_from(COALESCE_BLOCK, made)?;
+                if fast {
+                    if self.block_slots.len() <= slot {
+                        self.block_slots.resize(slot + 1, None);
+                    }
+                    self.block_slots[slot] = Some(self.blocks.len());
+                }
+                self.blocks.push(Block { start: block_start, buffer, offset, arena, data, dirty: Vec::new() });
+                COALESCE_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                QUEUED.store(true, Ordering::Release);
+            }
+            at = block_start + COALESCE_BLOCK;
+        }
+        // The card's own ranges in destination offsets: gaps meeting
+        // them are never merged across. On the fast path the list is
+        // cached in the feed (taken out here so the blocks can be
+        // borrowed mutably, restored below); it is recomputed only
+        // when the heap start or the ranges themselves change.
+        let mut blocked_taken: Option<(usize, Vec<(u64, u64)>)> = None;
+        let blocked_owned: Vec<(u64, u64)>;
+        let blocked: &[(u64, u64)] = if fast {
+            if !matches!(&self.blocked_cache, Some((at, _)) if *at == start) {
+                let ranges = self
+                    .cards_own
+                    .iter()
+                    .filter(|&&(_, b)| b > start)
+                    .map(|&(a, b)| ((a.max(start) - start) as u64, (b.max(start) - start) as u64))
+                    .collect();
+                self.blocked_cache = Some((start, ranges));
+            }
+            blocked_taken = self.blocked_cache.take();
+            &blocked_taken.as_ref().expect("cache just filled").1
+        } else {
+            blocked_owned = self
+                .cards_own
+                .iter()
+                .filter(|&&(_, b)| b > start)
+                .map(|&(a, b)| ((a.max(start) - start) as u64, (b.max(start) - start) as u64))
+                .collect();
+            &blocked_owned
+        };
+        let mut at = dest_from;
+        while at < dest_to {
+            let block_start = at / COALESCE_BLOCK * COALESCE_BLOCK;
+            let seg_end = dest_to.min(block_start + COALESCE_BLOCK);
+            let idx = if fast {
+                self.block_slots[(block_start / COALESCE_BLOCK) as usize].expect("block cut above")
+            } else {
+                self.blocks.iter().position(|b| b.start == block_start).expect("block cut above")
+            };
+            // Announced bytes into the block at their destination offset.
+            let src = start + at as usize;
+            let len = (seg_end - at) as usize;
+            // SAFETY: inside the block's staging cut, under the feed lock.
+            let dst = unsafe { self.blocks[idx].data.add((at - block_start) as usize) };
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut self.model {
+                let beside = &mut model[at as usize..seg_end as usize];
+                take(src, beside.as_mut_ptr(), len);
+                // SAFETY: staging cut, apart from the model.
+                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, len) };
+            } else {
+                take(src, dst, len);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            take(src, dst, len);
+            // Merge the dirty interval, filling any merged gap from
+            // title memory (gap 0: no gaps, exact announced union).
+            let (lo, hi, merged, gaps) = plan_merge(&self.blocks[idx].dirty, at, seg_end, gap, blocked);
+            for (g_from, g_to) in gaps {
+                let g_len = (g_to - g_from) as usize;
+                // SAFETY: gap lies inside this block's span and staging cut.
+                let g_dst = unsafe { self.blocks[idx].data.add((g_from - block_start) as usize) };
+                #[cfg(feature = "diagnostics")]
+                if let Some(model) = &mut self.model {
+                    let beside = &mut model[g_from as usize..g_to as usize];
+                    take(start + g_from as usize, beside.as_mut_ptr(), g_len);
+                    // SAFETY: staging cut, apart from the model.
+                    unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), g_dst, g_len) };
+                } else {
+                    take(start + g_from as usize, g_dst, g_len);
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                take(start + g_from as usize, g_dst, g_len);
+                COALESCE_COUNTS[3].fetch_add(g_to - g_from, Ordering::Relaxed);
+            }
+            let dirty = &mut self.blocks[idx].dirty;
+            dirty.splice(lo..hi, [merged]);
+            at = seg_end;
+        }
+        if blocked_taken.is_some() {
+            self.blocked_cache = blocked_taken;
+        }
+        COALESCE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Drains everything queued for submission `number`: legacy copies
+    /// first (the first fill, queued before any announcement), then one
+    /// copy per coalesced dirty interval. Each staging cut is taken by
+    /// `number` exactly once.
+    fn drain(&mut self, number: u64) -> Vec<Queued> {
+        QUEUED.store(false, Ordering::Release);
+        let mut queued = std::mem::take(&mut self.queued);
+        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| self.staging.taken(arena, number));
+        for slot in &mut self.block_slots {
+            *slot = None;
+        }
+        for block in std::mem::take(&mut self.blocks) {
+            self.staging.taken(block.arena, number);
+            for (s, e) in block.dirty {
+                COALESCE_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+                queued.push(Queued {
+                    buffer: block.buffer.clone(),
+                    offset: block.offset + (s - block.start),
+                    arena: block.arena,
+                    at: s,
+                    len: e - s,
+                    // The cut was already taken above, once.
+                    pieces: 0,
+                });
+            }
+        }
+        queued
     }
 }
 
@@ -1183,7 +1035,11 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    let mut feed = feed();
+    if feed.cards_own != joined {
+        feed.cards_own = joined;
+        feed.blocked_cache = None;
+    }
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -2127,6 +1983,16 @@ pub(crate) fn line(frames: f64) {
         n(c[FAULTED]),
     );
     lie_line(frames);
+    if coalesce_gap().is_some() {
+        let c: [u64; 4] = std::array::from_fn(|i| COALESCE_COUNTS[i].swap(0, Ordering::Relaxed));
+        tracing::info!(
+            "parakeet: fed-heap coalescing per frame: {:.1} announcement pieces into {:.1} blocks, {:.1} copies emitted, {:.1} KB of gap bytes",
+            n(c[0]),
+            n(c[1]),
+            n(c[2]),
+            c[3] as f64 / 1e3 / frames,
+        );
+    }
 }
 
 /// How the copies of the sends since the last line lie in the card buffer
@@ -2217,55 +2083,19 @@ fn take_queued_pieces<T>(
     }
 }
 
-/// Drains `pending_small` into `queued` (allocating upload memory unlocked if
-/// needed) and returns `(queued, card_buffer)` for submission `number`.
-fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let mut made: Option<Made> = None;
-    let (mut guard, held) = loop {
-        let mut guard = feed();
-        let held = std::time::Instant::now();
-        let Err(want) = guard.flush_pending(&mut made) else {
-            break (guard, held);
-        };
-        drop(guard);
-        count(HELD_US, held.elapsed().as_micros() as u64);
-        drop(made.take());
-        if let Some(m) = want.make() {
-            made = Some(m);
-            continue;
-        }
-        no_upload_memory();
-        // Preserve any remaining un-flushed `pending_small` / `scratch`
-        // so the next submission retries them once upload memory frees
-        // up instead of silently dropping part of the batch. Compact
-        // `scratch` so bytes from already-flushed blocks do not pin
-        // `SCRATCH_CAP` on subsequent small writes.
-        let mut guard = feed();
-        let held = std::time::Instant::now();
-        if !guard.pending_small.is_empty() {
-            let Feed { pending_small, scratch, .. } = &mut *guard;
-            compact_pending_writes(pending_small, scratch);
-        }
-        break (guard, held);
-    };
-    QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
-    let out = if guard.queued.is_empty() {
-        None
-    } else {
-        let queued = std::mem::take(&mut guard.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
-        guard.heap.as_ref().map(|h| (queued, h.shadow.buffer.clone()))
-    };
-    drop(guard);
-    count(HELD_US, held.elapsed().as_micros() as u64);
-    drop(made);
-    out
-}
-
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = drain_for_send(number)?;
+    let (queued, buffer) = {
+        let mut feed = feed();
+        if feed.queued.is_empty() && feed.blocks.is_empty() {
+            QUEUED.store(false, Ordering::Release);
+            return None;
+        }
+        let buffer = feed.heap.as_ref()?.shadow.buffer.clone();
+        let queued = feed.drain(number);
+        (queued, buffer)
+    };
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -2277,7 +2107,16 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let Some((queued, buffer)) = drain_for_send(number) else { return };
+    let (queued, buffer) = {
+        let mut feed = feed();
+        if feed.queued.is_empty() && feed.blocks.is_empty() {
+            QUEUED.store(false, Ordering::Release);
+            return;
+        }
+        let Some(buffer) = feed.heap.as_ref().map(|h| h.shadow.buffer.clone()) else { return };
+        let queued = feed.drain(number);
+        (queued, buffer)
+    };
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -2301,371 +2140,6 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
-    }
-}
-
-#[cfg(test)]
-mod coalesce_tests {
-    use super::*;
-
-    #[test]
-    fn coalesces_overlapping_touching_and_nearby_outside_cards_own() {
-        let heap_start = 0x1000_0000usize;
-        let cards_own = vec![(heap_start + 500, heap_start + 600)];
-        let mut writes = vec![
-            SmallWrite { at: 0, scratch_off: 0, len: 64 },
-            // Overlaps first write (later scratch_off wins)
-            SmallWrite { at: 32, scratch_off: 64, len: 64 },
-            // Gap of 128 bytes (<= 512, outside cards_own) -> merges
-            SmallWrite { at: 224, scratch_off: 128, len: 64 },
-            // Gap crosses cards_own [500, 600) -> MUST NOT merge
-            SmallWrite { at: 620, scratch_off: 192, len: 32 },
-            // Touching [620, 652) -> merges
-            SmallWrite { at: 652, scratch_off: 224, len: 32 },
-            // Gap > 512 -> separate block
-            SmallWrite { at: 2000, scratch_off: 256, len: 16 },
-        ];
-        let mut blocks = Vec::new();
-        coalesce_spans_into(&mut writes, heap_start, &cards_own, 512, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
-        assert_eq!(blocks.len(), 3);
-        assert_eq!((blocks[0].start, blocks[0].end, blocks[0].has_overlap), (0, 288, true));
-        assert_eq!(
-            writes[blocks[0].first..blocks[0].first + blocks[0].count]
-                .iter()
-                .map(|w| w.scratch_off)
-                .collect::<Vec<_>>(),
-            vec![0, 64, 128]
-        );
-        assert_eq!((blocks[1].start, blocks[1].end, blocks[1].has_overlap), (620, 684, false));
-        assert_eq!(
-            writes[blocks[1].first..blocks[1].first + blocks[1].count]
-                .iter()
-                .map(|w| w.scratch_off)
-                .collect::<Vec<_>>(),
-            vec![192, 224]
-        );
-        assert_eq!((blocks[2].start, blocks[2].end, blocks[2].has_overlap), (2000, 2016, false));
-    }
-
-    #[test]
-    fn assemble_block_replays_snapshots_chronologically_and_bridges_gaps() {
-        let heap_start = 0x2000_0000usize;
-        // Simulated CPU title memory (mutated after snapshots to prove snapshot isolation).
-        let mut title_mem = vec![0xAAu8; 64];
-        // cards_own covers [40, 48): must never be bridged or read.
-        let cards_own = vec![(heap_start + 40, heap_start + 48)];
-        let mut scratch = Vec::new();
-        let mut push_write = |at: u64, bytes: &[u8]| -> SmallWrite {
-            let off = scratch.len() as u32;
-            scratch.extend_from_slice(bytes);
-            SmallWrite { at, scratch_off: off, len: bytes.len() as u32 }
-        };
-        // 0: [0..8) = 0x11
-        let w0 = push_write(0, &[0x11; 8]);
-        // 1: [4..12) = 0x22 (overlaps w0 on [4..8), must win)
-        let w1 = push_write(4, &[0x22; 8]);
-        // gap [12..20) in CPU title_mem = 0x77 (outside cards_own)
-        title_mem[12..20].fill(0x77);
-        // 2: [20..28) = 0x33
-        let w2 = push_write(20, &[0x33; 8]);
-        // 3: late write landing inside the gap [14..18) = 0x44 (must override gap read!)
-        let w3 = push_write(14, &[0x44; 4]);
-        // Touching write [28..32) = 0x55
-        let w4 = push_write(28, &[0x55; 4]);
-        // Separate write after cards_own [50..54) = 0x66
-        let w5 = push_write(50, &[0x66; 4]);
-
-        // Mutate title_mem at snapshotted offsets to prove snapshots (not live memory) win.
-        title_mem[0..12].fill(0xEE);
-        title_mem[14..18].fill(0xEE);
-        title_mem[20..32].fill(0xEE);
-
-        let mut writes = vec![w0, w1, w2, w3, w4, w5];
-        let mut blocks = Vec::new();
-        coalesce_spans_into(&mut writes, heap_start, &cards_own, 64, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
-        assert_eq!(blocks.len(), 2, "cards_own must split the two blocks");
-        assert_eq!((blocks[0].start, blocks[0].end), (0, 32));
-        assert_eq!((blocks[1].start, blocks[1].end), (50, 54));
-
-        let mut out = Vec::new();
-        let mut gap_reads = Vec::new();
-        let group = &mut writes[blocks[0].first..blocks[0].first + blocks[0].count];
-        assemble_block(blocks[0].start, blocks[0].end, group, &scratch, &mut out, |at, dst| {
-            gap_reads.push((at, at + dst.len() as u64));
-            dst.copy_from_slice(&title_mem[at as usize..at as usize + dst.len()]);
-        });
-        // Only uncovered gaps [12..14) and [18..20) are read from title_mem (never [40..48)).
-        assert_eq!(gap_reads, vec![(12, 14), (18, 20)]);
-        let mut expected = Vec::new();
-        expected.extend_from_slice(&[0x11; 4]); // [0..4)
-        expected.extend_from_slice(&[0x22; 8]); // [4..12) w1 overwrote w0 on [4..8)
-        expected.extend_from_slice(&[0x77; 2]); // [12..14) bridged gap from title_mem
-        expected.extend_from_slice(&[0x44; 4]); // [14..18) w3 snapshot wins over title_mem
-        expected.extend_from_slice(&[0x77; 2]); // [18..20) bridged gap from title_mem
-        expected.extend_from_slice(&[0x33; 8]); // [20..28) w2
-        expected.extend_from_slice(&[0x55; 4]); // [28..32) w4 touching
-        assert_eq!(out, expected);
-    }
-
-    #[test]
-    fn caps_coalesced_span_and_total_bridged_gap_budget() {
-        let heap_start = 0x3000_0000usize;
-        // 2,000 sparse 1-byte writes separated by COALESCE_GAP (512 B):
-        // without caps this would amplify 2 KiB of scratch into a ~1 MiB single span!
-        let mut writes: Vec<SmallWrite> = (0..2000u32)
-            .map(|i| SmallWrite { at: u64::from(i) * (COALESCE_GAP + 1), scratch_off: i, len: 1 })
-            .collect();
-        let max_span = 64 << 10;
-        let max_total_gap = 128 << 10;
-        let mut blocks = Vec::new();
-        coalesce_spans_into(&mut writes, heap_start, &[], COALESCE_GAP, max_span, max_total_gap, &mut blocks);
-        let mut total_gap = 0u64;
-        for b in &blocks {
-            assert!(b.end - b.start <= max_span, "span {} exceeded cap {}", b.end - b.start, max_span);
-            let group = &writes[b.first..b.first + b.count];
-            let payload: u64 = group.iter().map(|w| u64::from(w.len)).sum();
-            total_gap += (b.end - b.start).saturating_sub(payload);
-        }
-        assert!(total_gap <= max_total_gap, "total bridged gap {total_gap} exceeded budget {max_total_gap}");
-        assert!(blocks.len() > 2, "sparse writes must split once span/gap caps are hit");
-    }
-
-    #[test]
-    fn pending_metadata_cap_bounds_sparse_one_byte_writes() {
-        // The predicate `queue()` uses: the count cap flips exactly at
-        // `MAX_PENDING_WRITES`, the scratch cap still bounds payload bytes.
-        assert!(!pending_over_cap(MAX_PENDING_WRITES - 1, 0, 1));
-        assert!(pending_over_cap(MAX_PENDING_WRITES, 0, 1));
-        assert!(!pending_over_cap(0, SCRATCH_CAP - 1, 1));
-        assert!(pending_over_cap(0, SCRATCH_CAP, 1));
-
-        // Adversarial feed: 1-byte writes 514 B apart (gap 513 > COALESCE_GAP),
-        // so none merge and each one needs its own `CoalescedBlock`. 16,384
-        // writes is two full cap windows plus change.
-        let step = COALESCE_GAP + 2;
-        let mut pending: Vec<SmallWrite> = Vec::new();
-        let mut scratch: Vec<u8> = Vec::new();
-        let mut peak_writes = 0usize;
-        let mut peak_metadata = 0usize;
-        let mut flushes = 0usize;
-        for i in 0..(MAX_PENDING_WRITES as u64 * 2) {
-            if pending_over_cap(pending.len(), scratch.len(), 1) {
-                // What `flush_pending` plans before handing blocks to staging.
-                let mut blocks = Vec::new();
-                coalesce_spans_into(
-                    &mut pending,
-                    0,
-                    &[],
-                    COALESCE_GAP,
-                    MAX_SPAN_BYTES,
-                    MAX_BRIDGED_GAP_BYTES,
-                    &mut blocks,
-                );
-                assert_eq!(blocks.len(), pending.len(), "sparse writes must not merge");
-                let retained = pending.len() * std::mem::size_of::<SmallWrite>()
-                    + blocks.len() * std::mem::size_of::<CoalescedBlock>();
-                assert!(retained <= 1 << 20, "flush metadata {retained} B over 1 MiB");
-                pending.clear();
-                scratch.clear();
-                flushes += 1;
-            }
-            let off = scratch.len() as u32;
-            scratch.push(0);
-            pending.push(SmallWrite { at: i * step, scratch_off: off, len: 1 });
-            peak_writes = peak_writes.max(pending.len());
-            assert!(pending.len() <= MAX_PENDING_WRITES, "buffered {} writes over the cap", pending.len());
-            // Worst-case plan for this buffered state: one block per write.
-            let metadata = pending.len()
-                * (std::mem::size_of::<SmallWrite>() + std::mem::size_of::<CoalescedBlock>());
-            peak_metadata = peak_metadata.max(metadata);
-            assert!(metadata <= 1 << 20, "buffered metadata {metadata} B over 1 MiB");
-        }
-        assert_eq!(peak_writes, MAX_PENDING_WRITES, "the cap must actually be reached");
-        assert_eq!(flushes, 1, "two cap windows need exactly one early flush");
-        assert_eq!(
-            peak_metadata,
-            MAX_PENDING_WRITES
-                * (std::mem::size_of::<SmallWrite>() + std::mem::size_of::<CoalescedBlock>())
-        );
-        assert_eq!(peak_metadata, 458_752, "x64 metadata budget changed");
-    }
-
-    #[test]
-    fn retry_after_partial_flush_preserves_chronological_order() {
-        let heap_start = 0x4000_0000usize;
-        let mut scratch = Vec::new();
-        let mut pending = Vec::new();
-        let push = |pending: &mut Vec<SmallWrite>, scratch: &mut Vec<u8>, at: u64, bytes: &[u8]| {
-            let off = scratch.len() as u32;
-            scratch.extend_from_slice(bytes);
-            pending.push(SmallWrite { at, scratch_off: off, len: bytes.len() as u32 });
-        };
-        // 3 early blocks that will "flush" before Err(want)
-        push(&mut pending, &mut scratch, 0, &[0x01; 16]);
-        push(&mut pending, &mut scratch, 2000, &[0x02; 16]);
-        push(&mut pending, &mut scratch, 4000, &[0x03; 16]);
-        // 2 later blocks that stay pending after Err(want)
-        push(&mut pending, &mut scratch, 10_000, &[0xAA; 16]);
-        push(&mut pending, &mut scratch, 20_000, &[0xBB; 16]);
-
-        let mut blocks = Vec::new();
-        coalesce_spans_into(&mut pending, heap_start, &[], 0, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
-        assert_eq!(blocks.len(), 5);
-        // Simulate Err(want) on block index 3: keep remaining tail [3..].
-        retain_unflushed_writes(&mut pending, blocks[3].first);
-        assert_eq!(pending.len(), 2);
-
-        // While the Feed lock is dropped for want.make(), another thread writes
-        // newer bytes overlapping the pending write at 10_000.
-        push(&mut pending, &mut scratch, 10_000, &[0xCC; 16]);
-
-        coalesce_spans_into(&mut pending, heap_start, &[], 0, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
-        assert_eq!(blocks.len(), 2);
-        assert_eq!((blocks[0].start, blocks[0].end, blocks[0].has_overlap), (10_000, 10_016, true));
-
-        let mut out = Vec::new();
-        let group = &mut pending[blocks[0].first..blocks[0].first + blocks[0].count];
-        assemble_block(blocks[0].start, blocks[0].end, group, &scratch, &mut out, |_, _| unreachable!());
-        assert_eq!(out, vec![0xCCu8; 16], "newer write arriving during retry must beat older pending snapshot");
-    }
-
-    #[test]
-    fn overlapping_writes_across_max_span_boundary_keep_last_writer_wins() {
-        let heap_start = 0x5000_0000usize;
-        let max_span = 128u64;
-        let mut scratch = Vec::new();
-        let mut push = |at: u64, bytes: &[u8]| -> SmallWrite {
-            let off = scratch.len() as u32;
-            scratch.extend_from_slice(bytes);
-            SmallWrite { at, scratch_off: off, len: bytes.len() as u32 }
-        };
-        // Older write straddling the max_span boundary [104..144) = 0x11
-        let w_old = push(104, &[0x11; 40]);
-        // Leading write [0..96) = 0x22
-        let w_head = push(0, &[0x22; 96]);
-        // Newer write [96..120) = 0x99 (touching w_head, overlapping w_old on [104..120))
-        let w_new = push(96, &[0x99; 24]);
-
-        let mut writes = vec![w_old, w_head, w_new];
-        let mut blocks = Vec::new();
-        coalesce_spans_into(&mut writes, heap_start, &[], 0, max_span, MAX_BRIDGED_GAP_BYTES, &mut blocks);
-
-        // Emitted blocks must be strictly disjoint so copy_runs never reorders overlaps.
-        for pair in blocks.windows(2) {
-            assert!(pair[0].end <= pair[1].start, "emitted blocks overlapped: {:?} vs {:?}", pair[0], pair[1]);
-        }
-
-        // Apply all blocks sequentially to a simulated GPU buffer and verify byte-for-byte result.
-        let mut gpu = vec![0u8; 160];
-        let mut out = Vec::new();
-        for b in &blocks {
-            let group = &mut writes[b.first..b.first + b.count];
-            assemble_block(b.start, b.end, group, &scratch, &mut out, |_, _| unreachable!());
-            gpu[b.start as usize..b.end as usize].copy_from_slice(&out);
-        }
-        assert_eq!(&gpu[0..96], &[0x22; 96]);
-        assert_eq!(&gpu[96..120], &[0x99; 24], "newer write must win over older write on [104..120)");
-        assert_eq!(&gpu[120..144], &[0x11; 24]);
-    }
-
-    #[test]
-    fn zero_max_gap_merges_only_overlapping_and_touching() {
-        let heap_start = 0x6000_0000usize;
-        let mut writes = vec![
-            SmallWrite { at: 0, scratch_off: 0, len: 32 },
-            SmallWrite { at: 16, scratch_off: 32, len: 32 },  // overlaps -> merges
-            SmallWrite { at: 48, scratch_off: 64, len: 16 },  // touching -> merges
-            SmallWrite { at: 65, scratch_off: 80, len: 16 },  // 1-byte gap -> MUST NOT merge when max_gap == 0
-        ];
-        let mut blocks = Vec::new();
-        coalesce_spans_into(&mut writes, heap_start, &[], 0, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
-        assert_eq!(blocks.len(), 2);
-        assert_eq!((blocks[0].start, blocks[0].end, blocks[0].has_overlap), (0, 64, true));
-        assert_eq!((blocks[1].start, blocks[1].end, blocks[1].has_overlap), (65, 81, false));
-    }
-
-    #[test]
-    fn compact_pending_reclaims_flushed_scratch_and_preserves_order() {
-        let mut scratch = Vec::new();
-        scratch.extend_from_slice(&[0xFF; 100]); // dead flushed bytes [0..100)
-        let off1 = scratch.len() as u32;
-        scratch.extend_from_slice(&[0x11; 8]);
-        scratch.extend_from_slice(&[0xEE; 50]); // dead flushed bytes
-        let off2 = scratch.len() as u32;
-        scratch.extend_from_slice(&[0x22; 12]);
-
-        // Unsorted by scratch_off (e.g. after coalesce_spans_into sorted by `at`)
-        let mut pending = vec![
-            SmallWrite { at: 10, scratch_off: off2, len: 12 },
-            SmallWrite { at: 500, scratch_off: off1, len: 8 },
-        ];
-        compact_pending_writes(&mut pending, &mut scratch);
-        assert_eq!(scratch.len(), 20);
-        assert_eq!(pending[0], SmallWrite { at: 500, scratch_off: 0, len: 8 });
-        assert_eq!(pending[1], SmallWrite { at: 10, scratch_off: 8, len: 12 });
-        assert_eq!(&scratch[0..8], &[0x11; 8]);
-        assert_eq!(&scratch[8..20], &[0x22; 12]);
-    }
-
-    #[test]
-    fn pending_conflicts_skips_disjoint_large_writes_and_catches_overlap_or_gap() {
-        let pending = vec![
-            SmallWrite { at: 1000, scratch_off: 0, len: 64 },
-            SmallWrite { at: 5000, scratch_off: 64, len: 32 },
-        ];
-        // Far away in both directions -> no flush needed (O(1) envelope skip)
-        assert!(!pending_conflicts(&pending, 1000, 5032, 20_000, 30_000, 512));
-        assert!(!pending_conflicts(&pending, 1000, 5032, 0, 400, 512));
-        // Strictly outside pad (1064 + 512 = 1576) -> no conflict
-        assert!(!pending_conflicts(&pending, 1000, 5032, 1576, 4488, 512));
-        // Within pad of [1000, 1064) -> conflict
-        assert!(pending_conflicts(&pending, 1000, 5032, 1500, 4000, 512));
-        // Direct overlap with [5000, 5032) even with pad == 0 -> conflict
-        assert!(pending_conflicts(&pending, 1000, 5032, 5016, 12_000, 0));
-    }
-
-    #[test]
-    fn long_overlap_chain_stays_within_max_span_and_preserves_order() {
-        let heap_start = 0x7000_0000usize;
-        let max_span = 128u64;
-        let mut scratch = Vec::new();
-        let mut writes = Vec::new();
-        let mut expected = vec![0u8; 512];
-
-        // Build an overlapping staircase [0..448) > 3 * max_span, then add an
-        // older write straddling a split boundary followed by a newer override.
-        for i in 0..27u64 {
-            let at = i * 16;
-            let val = (i as u8).wrapping_add(1);
-            let bytes = [val; 32];
-            let off = scratch.len() as u32;
-            scratch.extend_from_slice(&bytes);
-            writes.push(SmallWrite { at, scratch_off: off, len: 32 });
-            expected[at as usize..at as usize + 32].fill(val);
-        }
-        // Newer write straddling the 128-byte and 256-byte boundaries ([120..264)).
-        let override_bytes = [0xFEu8; 144];
-        let off = scratch.len() as u32;
-        scratch.extend_from_slice(&override_bytes);
-        writes.push(SmallWrite { at: 120, scratch_off: off, len: 144 });
-        expected[120..264].fill(0xFE);
-
-        let mut blocks = Vec::new();
-        coalesce_spans_into(&mut writes, heap_start, &[], 0, max_span, MAX_BRIDGED_GAP_BYTES, &mut blocks);
-        assert!(blocks.len() >= 4, "long overlap chain must split into <= max_span windows");
-        for pair in blocks.windows(2) {
-            assert!(pair[0].end <= pair[1].start, "split blocks overlapped: {:?} vs {:?}", pair[0], pair[1]);
-        }
-
-        let mut gpu = vec![0u8; 512];
-        let mut out = Vec::new();
-        for b in &blocks {
-            assert!(b.end - b.start <= max_span, "span {} exceeded cap {max_span}", b.end - b.start);
-            let group = &mut writes[b.first..b.first + b.count];
-            assemble_block(b.start, b.end, group, &scratch, &mut out, |_, _| unreachable!());
-            gpu[b.start as usize..b.end as usize].copy_from_slice(&out);
-        }
-        assert_eq!(gpu, expected);
     }
 }
 
@@ -2732,6 +2206,70 @@ mod tests {
             let expected = old_outside(from, to, &skip);
             assert_eq!(got, expected, "from={from} to={to} skip={skip:?}");
             assert_eq!(got_into, expected);
+        }
+    }
+
+    #[test]
+    fn plan_merge_gap0_is_exact_announced_union() {
+        // Overlap and touch merge; a 1-byte gap does not.
+        let dirty = [(0, 100), (200, 300), (400, 500)];
+        let (lo, hi, merged, gaps) = plan_merge(&dirty, 90, 200, 0, &[]);
+        assert_eq!((lo, hi, merged), (0, 2, (0, 300)));
+        assert!(gaps.is_empty());
+        let (lo, hi, merged, gaps) = plan_merge(&dirty, 301, 399, 0, &[]);
+        assert_eq!((lo, hi, merged), (2, 2, (301, 399)));
+        assert!(gaps.is_empty());
+        // Fully inside an existing interval: union unchanged.
+        let (lo, hi, merged, gaps) = plan_merge(&dirty, 220, 260, 0, &[]);
+        assert_eq!((lo, hi, merged), (1, 2, (200, 300)));
+        assert!(gaps.is_empty());
+    }
+
+    #[test]
+    fn plan_merge_gap_fills_only_unblocked_gaps() {
+        let dirty = [(0, 100), (200, 300), (1000, 1100)];
+        // Gap 150 bridges the first two, reporting the gap to fill;
+        // the far interval stays apart.
+        let (lo, hi, merged, gaps) = plan_merge(&dirty, 120, 180, 150, &[]);
+        assert_eq!((lo, hi, merged), (0, 2, (0, 300)));
+        assert_eq!(gaps, [(100, 120), (180, 200)]);
+        // A blocked span in the gap (card's own) stops the merge.
+        let (lo, hi, merged, gaps) = plan_merge(&dirty, 120, 180, 150, &[(100, 120)]);
+        assert_eq!((lo, hi, merged), (1, 2, (120, 300)));
+        assert_eq!(gaps, [(180, 200)]);
+        let (lo, hi, merged, gaps) = plan_merge(&dirty, 120, 180, 150, &[(180, 200)]);
+        assert_eq!((lo, hi, merged), (0, 1, (0, 180)));
+        assert_eq!(gaps, [(100, 120)]);
+        // Randomized: gap 0 merged union == announced union, always.
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..500 {
+            let mut dirty: Vec<(u64, u64)> = Vec::new();
+            let mut covered = [false; 512];
+            for _ in 0..40 {
+                let a = next() % 480;
+                let b = (a + 1 + next() % 32).min(512);
+                for c in &mut covered[a as usize..b as usize] {
+                    *c = true;
+                }
+                let (lo, hi, merged, gaps) = plan_merge(&dirty, a, b, 0, &[]);
+                assert!(gaps.is_empty());
+                dirty.splice(lo..hi, [merged]);
+            }
+            let mut got = [false; 512];
+            for &(a, b) in &dirty {
+                for c in &mut got[a as usize..b as usize] {
+                    *c = true;
+                }
+            }
+            assert_eq!(got, covered);
+            // Sorted and apart.
+            assert!(dirty.windows(2).all(|w| w[0].1 < w[1].0));
         }
     }
 
