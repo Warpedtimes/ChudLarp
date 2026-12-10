@@ -763,13 +763,14 @@ impl HostPipeline {
         } else {
             denied_stages(&visible)
         };
-        let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some(), deny) {
+        let (root, root_bytes) = match root_signature(host, &params, &samplers, compute.is_some(), deny) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
             }
         };
+        let mut root_blob = root_bytes.to_vec();
         // Only names the cached blobs from here on.
         root_blob.extend(places);
         let code = |i: usize| {
@@ -893,13 +894,33 @@ impl HostPipeline {
         // that completes each one from the three vertices the vertex
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
-        let mut rect_gs = None;
+        let mut rect_gs: Option<Arc<[u8]>> = None;
         if g.topology.0 == RECTANGLES {
-            let ps = picked.get(1);
-            let vs = &picked[0].host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
-                Ok(gs) => rect_gs = Some(gs),
-                Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
+            let vertex = &stages[0].0;
+            let vs = picked[0];
+            let pixel = picked.get(1).copied();
+            let replaced = vs.replaced || pixel.is_some_and(|translated| translated.replaced);
+            let key = (vertex.full_hash, stages.get(1).map(|(shader, _, _)| shader.full_hash), quad);
+            let cached = (experimental_caches_on() && !replaced)
+                .then(|| rect_gs_cache().read().unwrap_or_else(|error| error.into_inner()).get(&key).cloned())
+                .flatten();
+            if let Some(cached) = cached {
+                rect_gs = Some(cached);
+            } else {
+                match larp_shader::emit::rect_list_gs(&vs.host.dxil, pixel.map(|t| &t.host.dxil[..])) {
+                    Ok(gs) => {
+                        let gs: Arc<[u8]> = Arc::from(gs);
+                        if experimental_caches_on() && !replaced {
+                            remember_rect_gs(key, gs.clone());
+                        }
+                        rect_gs = Some(gs);
+                    }
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        ?shaders,
+                        "rectangle geometry stage: not made, the draws fall back"
+                    ),
+                }
             }
         }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
@@ -936,7 +957,7 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
+        let name = |gs: Option<&Arc<[u8]>>| match gs {
             Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
             None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
         };
@@ -1609,13 +1630,163 @@ pub(crate) fn denied_stages(visible: &[D3D12_SHADER_VISIBILITY]) -> D3D12_ROOT_S
     deny
 }
 
+type RectGsKey = ([u8; 32], Option<[u8; 32]>, bool);
+type RectGsCache = RwLock<HashMap<RectGsKey, Arc<[u8]>>>;
+const RECT_GS_CACHE_LIMIT: usize = 4096;
+
+fn experimental_caches_enabled(on_wine: bool, setting: Option<&str>) -> bool {
+    !on_wine
+        && setting.is_some_and(|value| {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+}
+
+fn experimental_caches_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on_wine = crate::host::on_wine();
+        let setting = std::env::var("LARP_PIPELINE_CACHE_EXPERIMENTS").ok();
+        let on = experimental_caches_enabled(on_wine, setting.as_deref());
+        if on_wine {
+            tracing::info!("pipeline caches: experimental caches disabled under Wine");
+        } else if !on {
+            tracing::info!("pipeline caches: semantic root and rectangle GS caches disabled by default");
+        }
+        on
+    })
+}
+
+fn rect_gs_cache() -> &'static RectGsCache {
+    static CACHE: OnceLock<RectGsCache> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn remember_rect_gs(key: RectGsKey, shader: Arc<[u8]>) {
+    let mut cache = rect_gs_cache().write().unwrap_or_else(|error| error.into_inner());
+    insert_rect_gs(&mut cache, key, shader, RECT_GS_CACHE_LIMIT);
+}
+
+fn insert_rect_gs(cache: &mut HashMap<RectGsKey, Arc<[u8]>>, key: RectGsKey, shader: Arc<[u8]>, limit: usize) {
+    if cache.len() >= limit && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, shader);
+}
+
 fn root_signature(
-    device: &ID3D12Device,
+    host: &crate::host::Host,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
     deny: D3D12_ROOT_SIGNATURE_FLAGS,
-) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
+    if experimental_caches_on() {
+        let key = RootCacheKey::Semantic(root_signature_cache_key(
+            params, samplers, compute, deny,
+        ));
+        cached_root(&host.device, key, || {
+            let bytes = serialize_root_signature(params, samplers, compute, deny)?;
+            let root = create_root_signature(&host.device, &bytes)?;
+            Ok((root, Arc::from(bytes)))
+        })
+    } else {
+        // Preserve main's serialized-byte cache when the semantic fast path is
+        // off, without keeping a second permanent root-signature cache.
+        let bytes = serialize_root_signature(params, samplers, compute, deny)?;
+        let key = RootCacheKey::Serialized(bytes.clone());
+        cached_root(&host.device, key, || {
+            let root = create_root_signature(&host.device, &bytes)?;
+            Ok((root, Arc::from(bytes)))
+        })
+    }
+}
+
+fn root_signature_cache_key(
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+    deny: D3D12_ROOT_SIGNATURE_FLAGS,
+) -> Vec<u8> {
+    let mut key = encode_root_signature_key(params, samplers, compute);
+    key.extend_from_slice(&deny.0.to_le_bytes());
+    key
+}
+
+fn encode_root_signature_key(
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+) -> Vec<u8> {
+    let mut key = Vec::with_capacity(9 + params.len() * 20 + samplers.len() * 52);
+    key.push(u8::from(compute));
+    key.extend_from_slice(&(params.len() as u32).to_le_bytes());
+    key.extend_from_slice(&(samplers.len() as u32).to_le_bytes());
+    for parameter in params {
+        key.extend_from_slice(&parameter.ParameterType.0.to_le_bytes());
+        key.extend_from_slice(&parameter.ShaderVisibility.0.to_le_bytes());
+        // SAFETY: `ParameterType` selects the initialized union field and
+        // descriptor tables point to `NumDescriptorRanges` live entries.
+        unsafe {
+            match parameter.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                    let constants = parameter.Anonymous.Constants;
+                    key.extend_from_slice(&constants.ShaderRegister.to_le_bytes());
+                    key.extend_from_slice(&constants.RegisterSpace.to_le_bytes());
+                    key.extend_from_slice(&constants.Num32BitValues.to_le_bytes());
+                }
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                    let table = parameter.Anonymous.DescriptorTable;
+                    key.extend_from_slice(&table.NumDescriptorRanges.to_le_bytes());
+                    let ranges = if table.NumDescriptorRanges == 0 || table.pDescriptorRanges.is_null() {
+                        &[]
+                    } else {
+                        std::slice::from_raw_parts(table.pDescriptorRanges, table.NumDescriptorRanges as usize)
+                    };
+                    for range in ranges {
+                        key.extend_from_slice(&range.RangeType.0.to_le_bytes());
+                        key.extend_from_slice(&range.NumDescriptors.to_le_bytes());
+                        key.extend_from_slice(&range.BaseShaderRegister.to_le_bytes());
+                        key.extend_from_slice(&range.RegisterSpace.to_le_bytes());
+                        key.extend_from_slice(&range.Flags.0.to_le_bytes());
+                        key.extend_from_slice(&range.OffsetInDescriptorsFromTableStart.to_le_bytes());
+                    }
+                }
+                _ => {
+                    let descriptor = parameter.Anonymous.Descriptor;
+                    key.extend_from_slice(&descriptor.ShaderRegister.to_le_bytes());
+                    key.extend_from_slice(&descriptor.RegisterSpace.to_le_bytes());
+                    key.extend_from_slice(&descriptor.Flags.0.to_le_bytes());
+                }
+            }
+        }
+    }
+    for sampler in samplers {
+        key.extend_from_slice(&sampler.Filter.0.to_le_bytes());
+        key.extend_from_slice(&sampler.AddressU.0.to_le_bytes());
+        key.extend_from_slice(&sampler.AddressV.0.to_le_bytes());
+        key.extend_from_slice(&sampler.AddressW.0.to_le_bytes());
+        key.extend_from_slice(&sampler.MipLODBias.to_bits().to_le_bytes());
+        key.extend_from_slice(&sampler.MaxAnisotropy.to_le_bytes());
+        key.extend_from_slice(&sampler.ComparisonFunc.0.to_le_bytes());
+        key.extend_from_slice(&sampler.BorderColor.0.to_le_bytes());
+        key.extend_from_slice(&sampler.MinLOD.to_bits().to_le_bytes());
+        key.extend_from_slice(&sampler.MaxLOD.to_bits().to_le_bytes());
+        key.extend_from_slice(&sampler.ShaderRegister.to_le_bytes());
+        key.extend_from_slice(&sampler.RegisterSpace.to_le_bytes());
+        key.extend_from_slice(&sampler.ShaderVisibility.0.to_le_bytes());
+    }
+    key
+}
+
+fn serialize_root_signature(
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+    deny: D3D12_ROOT_SIGNATURE_FLAGS,
+) -> windows::core::Result<Vec<u8>> {
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1654,22 +1825,34 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((cached_root(device, bytes)?, bytes.to_vec()))
+        Ok(bytes.to_vec())
     }
+}
+
+fn create_root_signature(
+    device: &ID3D12Device,
+    bytes: &[u8],
+) -> windows::core::Result<ID3D12RootSignature> {
+    // SAFETY: `bytes` contains a complete serialized root signature.
+    unsafe { device.CreateRootSignature(0, bytes) }
 }
 
 /// A root signature shared by every host pipeline whose serialized root
 /// signature is the same. Made once, never changed after, and only read:
 /// D3D12 root signatures are free-threaded immutable objects (as `make`'s
 /// `Pending` relies on), and the binding marks the interface `Send + Sync`.
-struct SharedRoot(ID3D12RootSignature);
+struct SharedRoot(ID3D12RootSignature, Arc<[u8]>);
 
-/// The root signature `device` makes of the serialized `bytes`, made once
-/// per device and bytes: many title pipelines translate to the same few
-/// root signatures, and the host makes each anew otherwise. A failure is
-/// not kept. Keyed by the device's address as well, so a second device (a
-/// test's) never gets the first one's; the host itself makes one device for
-/// the run (`crate::host::host`).
+#[derive(Hash, PartialEq, Eq)]
+enum RootCacheKey {
+    Serialized(Vec<u8>),
+    Semantic(Vec<u8>),
+}
+
+/// One root signature per device and cache key. By default, the key is the
+/// serialized bytes as on main; the opt-in fast path keys by semantic inputs.
+/// The same map stores the root and serialized bytes for pipeline blob naming.
+/// A failure is not kept.
 ///
 /// Keying by the raw address is sound although the map holds no reference
 /// to the device itself: every root signature kept under an address is a
@@ -1678,27 +1861,58 @@ struct SharedRoot(ID3D12RootSignature);
 /// entries are never removed, so a device with an entry here stays alive
 /// for the process, and its address can never be freed and reused by
 /// another device that would then be served the first one's root signatures.
-fn cached_root(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3D12RootSignature> {
+fn cached_root(
+    device: &ID3D12Device,
+    key: RootCacheKey,
+    make: impl FnOnce() -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)>,
+) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
     use windows::core::Interface;
-    type Roots = HashMap<usize, HashMap<Vec<u8>, SharedRoot>>;
+    type Roots = HashMap<usize, HashMap<RootCacheKey, SharedRoot>>;
     static ROOTS: LazyLock<RwLock<Roots>> = LazyLock::new(Default::default);
     let raw = device.as_raw() as usize;
-    if let Some(root) = ROOTS.read().unwrap_or_else(|e| e.into_inner()).get(&raw).and_then(|roots| roots.get(bytes)) {
-        return Ok(root.0.clone());
+    let cached = ROOTS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&raw)
+        .and_then(|roots| roots.get(&key))
+        .map(|root| (root.0.clone(), root.1.clone()));
+    cache_hit_or_make(cached, || {
+        // Made outside the lock: the driver may take a while.
+        let (made, bytes) = make()?;
+        let candidate = SharedRoot(made, bytes);
+        let mut roots = ROOTS.write().unwrap_or_else(|e| e.into_inner());
+        // Another thread may have made the same one meanwhile: every caller
+        // takes the one kept first.
+        let kept = roots.entry(raw).or_default().entry(key).or_insert(candidate);
+        Ok((kept.0.clone(), kept.1.clone()))
+    })
+}
+
+fn cache_hit_or_make<T, E>(cached: Option<T>, make: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    if let Some(hit) = cached {
+        return Ok(hit);
     }
-    // Made outside the lock: the driver may take a while.
-    // SAFETY: `bytes` is a whole serialized root signature.
-    let made: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes)? };
-    let mut roots = ROOTS.write().unwrap_or_else(|e| e.into_inner());
-    // Another thread may have made the same one meanwhile: every caller
-    // takes the one kept first.
-    let kept = roots.entry(raw).or_default().entry(bytes.to_vec()).or_insert(SharedRoot(made));
-    Ok(kept.0.clone())
+    make()
 }
 
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+
+    #[test]
+    fn cache_hit_does_not_run_the_miss_closure() {
+        use std::cell::Cell;
+
+        let creations = Cell::new(0);
+        let cached = cache_hit_or_make(Some(7), || {
+            creations.set(creations.get() + 1);
+            Ok::<_, ()>(8)
+        })
+        .expect("cached value");
+
+        assert_eq!(cached, 7);
+        assert_eq!(creations.get(), 0);
+    }
 
     #[test]
     fn borrowed_code_names_blobs_as_copied_code_did() {
@@ -1794,20 +2008,37 @@ mod cache_tests {
         }
 
         let (four, eight) = (serialized_root(4), serialized_root(8));
-        let a = cached_root(&hardware, &four).expect("made");
-        let b = cached_root(&hardware, &four).expect("kept");
-        assert_eq!(a.as_raw(), b.as_raw(), "one root signature per device and bytes");
-        assert_ne!(a.as_raw(), cached_root(&hardware, &eight).expect("made").as_raw());
+        let cached = |device: &ID3D12Device, key: &[u8], bytes: &[u8]| {
+            cached_root(device, RootCacheKey::Serialized(key.to_vec()), || {
+                // SAFETY: `bytes` is a whole serialized root signature.
+                let root = unsafe { device.CreateRootSignature(0, bytes)? };
+                Ok((root, Arc::from(bytes)))
+            })
+        };
+        let a = cached(&hardware, b"four", &four).expect("made");
+        let b = cached(&hardware, b"four", &four).expect("kept");
+        assert_eq!(
+            a.0.as_raw(),
+            b.0.as_raw(),
+            "one root signature per device and key"
+        );
+        assert_ne!(
+            a.0.as_raw(),
+            cached(&hardware, b"eight", &eight).expect("made").0.as_raw()
+        );
         if two_devices {
-            let w = cached_root(&warp, &four).expect("made on WARP");
-            assert_ne!(a.as_raw(), w.as_raw(), "another device makes its own");
+            let w = cached(&warp, b"four", &four).expect("made on WARP");
+            assert_ne!(a.0.as_raw(), w.0.as_raw(), "another device makes its own");
             assert_eq!(
-                w.as_raw(),
-                cached_root(&warp, &four).expect("kept").as_raw()
+                w.0.as_raw(),
+                cached(&warp, b"four", &four).expect("kept").0.as_raw()
             );
         }
-        assert!(cached_root(&hardware, b"not a root signature").is_err());
-        assert!(cached_root(&hardware, b"not a root signature").is_err(), "a failure is not kept");
+        assert!(cached(&hardware, b"bad", b"not a root signature").is_err());
+        assert!(
+            cached(&hardware, b"bad", b"not a root signature").is_err(),
+            "a failure is not kept"
+        );
 
         let first = device2(&hardware).expect("ID3D12Device2");
         assert!(std::ptr::eq(first, device2(&hardware).expect("kept")));
