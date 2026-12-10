@@ -2914,7 +2914,12 @@ pub fn handle_window_message(
                 && !menu_open
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
             {
-                if wparam == 0x74 /* VK_F5 */ {
+                if wparam == 0x7A /* VK_F11 */ {
+                    // Local: soft triggers (the gym's slow lower, and the like).
+                    let next = !SOFT_TRIGGERS.fetch_xor(true, Ordering::SeqCst);
+                    tracing::info!(active = next, "mouse: soft triggers toggled (F11)");
+                    return true;
+                } else if wparam == 0x74 /* VK_F5 */ {
                     let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
                     tracing::info!(active = next, "mouse: force on-foot mode toggled (F5)");
                     return true;
@@ -3434,6 +3439,19 @@ fn wheel_scroll_trigger(notch: i32, invert: bool) -> Option<bool> {
 /// key is released, until the key really is released. `(picked, left_was_down)`.
 static WHEEL_PICK: Mutex<(bool, bool)> = Mutex::new((false, false));
 
+/// Local: F11 toggles soft triggers: a mouse button's on/off eases the
+/// trigger in and out over `SOFT_TRIGGER_SECS` instead of snapping, so a
+/// hold-then-ease-off prompt (the gym bench's lower) can be met by letting go.
+static SOFT_TRIGGERS: AtomicBool = AtomicBool::new(false);
+const SOFT_TRIGGER_SECS: f32 = 0.5;
+static SOFT_TRIGGER_STATE: Mutex<(Option<Instant>, f32, f32)> = Mutex::new((None, 0.0, 0.0));
+
+/// Moves `cur` toward `target` by at most `dt / SOFT_TRIGGER_SECS`.
+fn soft_trigger_step(cur: f32, target: f32, dt: f32) -> f32 {
+    let step = (dt / SOFT_TRIGGER_SECS).max(0.0);
+    if target > cur { (cur + step).min(target) } else { (cur - step).max(target) }
+}
+
 /// One poll of [`WHEEL_PICK`]: true while LB is to be held back.
 fn wheel_pick_step(state: &mut (bool, bool), wheel_open: bool, left: bool, lb_held: bool) -> bool {
     if !lb_held {
@@ -3801,6 +3819,22 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     if map.right_trigger {
         right_trigger = 1.0;
     }
+    {
+        let mut st = SOFT_TRIGGER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        // Cap the step so a long gap between polls does not jump.
+        let dt = st.0.map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.1));
+        st.0 = Some(now);
+        if SOFT_TRIGGERS.load(Ordering::Relaxed) && !scroll_wheel && !map_open {
+            st.1 = soft_trigger_step(st.1, left_trigger, dt);
+            st.2 = soft_trigger_step(st.2, right_trigger, dt);
+            left_trigger = st.1;
+            right_trigger = st.2;
+        } else {
+            st.1 = left_trigger;
+            st.2 = right_trigger;
+        }
+    }
 
     // Local: `ui_accept` keys press A (select) instead of their own binding
     // while a menu-like screen is up: the map, a pause / front end / shop
@@ -3929,7 +3963,22 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn wheel_scroll_presses_the_buttons_triggers_one_a_notch() {
+    fn soft_trigger_eases_over_half_a_second() {
+        let mut v = 1.0;
+        for _ in 0..5 {
+            v = soft_trigger_step(v, 0.0, 0.05);
+        }
+        assert!((v - 0.5).abs() < 1e-5);
+        for _ in 0..10 {
+            v = soft_trigger_step(v, 0.0, 0.05);
+        }
+        assert_eq!(v, 0.0);
+        assert!((soft_trigger_step(0.0, 1.0, 0.1) - 0.2).abs() < 1e-6);
+        assert_eq!(soft_trigger_step(0.9, 1.0, 0.1), 1.0);
+    }
+
+    #[test]
+        fn wheel_scroll_presses_the_buttons_triggers_one_a_notch() {
         assert_eq!(super::wheel_scroll_trigger(120, false), Some(true), "up: left button's (RT)");
         assert_eq!(super::wheel_scroll_trigger(-120, false), Some(false), "down: right button's (LT)");
         assert_eq!(super::wheel_scroll_trigger(120, true), Some(false));
