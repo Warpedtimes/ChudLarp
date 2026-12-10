@@ -194,12 +194,45 @@ pub fn loop_report() -> bool {
 ///   over the blocks above it.
 ///   128 merges contiguous provably non-wrapping scalar `rawBufferLoad.f32`
 ///   calls into wide loads.
+///   256 unsigned bounds: clamps, masks and overflow tests that cannot
+///   change a value, and integer cast chains (`LARP_SHADER_OPT_INT_RANGE`).
+///   512 a select whose every use needs only one side's lanes gives that
+///   side (`LARP_SHADER_OPT_GUARDS`).
+///   1024 native bitfield extracts and lane-mask bit counts
+///   (`LARP_SHADER_OPT_IDIOMS`).
+///
+/// Unset, the default set is every pass but those in
+/// `bitcode::opt::DEFAULT_OFF`. Then each pass named in
+/// [`OPT_SWITCHES`] can be turned on or off by its own variable
+/// (`1`/`on`/`true` or `0`/`off`/`false`), over the set above.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+    *PASSES.get_or_init(|| {
+        let mut passes = parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref());
+        for &(name, bit) in OPT_SWITCHES {
+            passes = apply_opt_switch(passes, bit, std::env::var(name).ok().as_deref());
+        }
+        passes
+    })
+}
+
+/// The clean-up passes with a switch of their own (see [`shader_opt`]).
+pub const OPT_SWITCHES: &[(&str, u32)] = &[
+    ("LARP_SHADER_OPT_INT_RANGE", bitcode::opt::INT_RANGE),
+    ("LARP_SHADER_OPT_GUARDS", bitcode::opt::GUARDS),
+    ("LARP_SHADER_OPT_IDIOMS", bitcode::opt::IDIOMS),
+];
+
+/// `passes` with `bit` set or cleared by a pass's own switch's value.
+fn apply_opt_switch(passes: u32, bit: u32, value: Option<&str>) -> u32 {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true") => passes | bit,
+        Some("0" | "off" | "false") => passes & !bit,
+        _ => passes,
+    }
 }
 
 /// Whether pixel-shader discard calls are deferred to a unified exit block.
@@ -226,7 +259,9 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+    parsed.map_or(bitcode::opt::ALL & !bitcode::opt::DEFAULT_OFF, |n| {
+        n & bitcode::opt::ALL
+    })
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -1324,5 +1359,23 @@ fn form_note(c: &Container, form: &str, r: &Result<(HostShader, Option<u32>), Sh
 fn form_note_plain(c: &Container, form: &str) {
     if form_log_on() {
         eprintln!("WAVEFORM {:016x} {form}", by_hash::hash(c));
+    }
+}
+
+#[cfg(test)]
+mod opt_switch_tests {
+    use super::{apply_opt_switch, bitcode::opt, parse_shader_opt};
+
+    #[test]
+    fn unset_is_every_pass_but_the_default_off_ones_and_switches_override() {
+        assert_eq!(parse_shader_opt(None), opt::ALL & !opt::DEFAULT_OFF);
+        assert_eq!(parse_shader_opt(Some("0")), 0);
+        assert_eq!(parse_shader_opt(Some("0x100")), opt::INT_RANGE);
+        let all = opt::ALL;
+        assert_eq!(apply_opt_switch(all, opt::INT_RANGE, Some("0")), all & !opt::INT_RANGE);
+        assert_eq!(apply_opt_switch(all, opt::INT_RANGE, Some(" OFF ")), all & !opt::INT_RANGE);
+        assert_eq!(apply_opt_switch(0, opt::INT_RANGE, Some("on")), opt::INT_RANGE);
+        assert_eq!(apply_opt_switch(all, opt::INT_RANGE, Some("maybe")), all);
+        assert_eq!(apply_opt_switch(all, opt::INT_RANGE, None), all);
     }
 }

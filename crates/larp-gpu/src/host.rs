@@ -498,6 +498,26 @@ pub(crate) fn submissions() -> (u64, u64) {
 /// allocator it records from (`crate::allocators`).
 type Small = (crate::allocators::Lease, ID3D12GraphicsCommandList);
 
+/// A fill done on the card ahead of a list ([`fill_late`]): the scratch
+/// chunk and the offset in it, the host copy and the offset in its buffer,
+/// the bytes.
+type CardFill = (ID3D12Resource, u64, std::sync::Arc<crate::shadow::Shadow>, u64, u64);
+
+/// `LARP_COALESCE_PRELUDES` (VODKA's command-list coalescing): the work
+/// the layer records ahead of title lists in one submission (the title's
+/// waits recorded again, [`Host::sync_list`], and the fills done on the
+/// card, [`HostList::prelude`]) goes on one list of ours per stretch
+/// between two title lists that are sent, not one list per kind per title
+/// list. Off by default.
+struct MergedPrelude {
+    small: Small,
+    /// Fills of the stretch, recorded together at its end: behind every
+    /// wait of the stretch (a fill only feeds the title lists behind it),
+    /// each scratch chunk taken to the read state once, after all its
+    /// copies.
+    fills: Vec<CardFill>,
+}
+
 /// The graphics queue's lists of the layer's sends ([`Host::small_list`]:
 /// readback objects' bytes up to their copies, [`Host::small_send`]; the
 /// texture events' uploads; title lists' waits
@@ -3810,7 +3830,7 @@ pub(crate) struct HostList {
     /// With [`fill_late`]: fills of this submission done on the card, in its
     /// prelude: the scratch chunk and the offset in it, the host copy and
     /// the offset in its buffer, the bytes.
-    card_fills: Mutex<Vec<(ID3D12Resource, u64, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>,
+    card_fills: Mutex<Vec<CardFill>>,
     /// With [`copy_late`]: the ranges of host copies this submission's
     /// card copies write (copy, address, bytes), declared as shaders'
     /// writes are (`Step::GpuWrite`) so that the flight's landing puts
@@ -6548,6 +6568,10 @@ pub(crate) fn fill_late() -> bool {
 /// began; the bytes the card copied, and the preludes that did.
 static FILL_LATE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+/// [`MergedPrelude`]: coalesced prelude lists sent, and the separate lists
+/// (waits recorded again and fill preludes) they replaced.
+static COALESCED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Since the last frame-rate line: tables' constant views in the fed
 /// graphics heap read where they are, in the heap view
 /// (`crate::draw`'s `table_constants`).
@@ -7876,6 +7900,14 @@ fn late_line(frames: f64) {
             l[1] as f64 / frames,
             l[2] as f64 / 1e3 / frames,
         );
+        let merged: Vec<u64> = COALESCED.iter().map(|r| r.swap(0, Ordering::Relaxed)).collect();
+        tracing::debug!(
+            "  coalesced submission preludes (LARP_COALESCE_PRELUDES, on: {}), per frame: {:.1} lists sent for {:.1} \
+             waits recorded again and fill preludes",
+            u8::from(crate::perf_flags::coalesce_preludes()),
+            merged[0] as f64 / frames,
+            merged[1] as f64 / frames,
+        );
         tracing::debug!(
             "  tables' constant views in the fed graphics heap, read in the heap view with no copy: {:.1} a frame",
             CONSTANTS_IN_PLACE.swap(0, Ordering::Relaxed) as f64 / frames,
@@ -8522,6 +8554,62 @@ impl Host {
         let out = if recorded && closed { list.cast().ok() } else { None };
         keep_small(number, (lease, list), Vec::new());
         out
+    }
+
+    /// [`MergedPrelude`]: the open list of the stretch, opened on first use.
+    /// `None` where no list could be had (the caller falls back to a list
+    /// per piece of work).
+    fn merged_prelude<'a>(&self, merged: &'a mut Option<MergedPrelude>) -> Option<&'a mut MergedPrelude> {
+        if merged.is_none() {
+            *merged = Some(MergedPrelude { small: self.small_list()?, fills: Vec::new() });
+        }
+        merged.as_mut()
+    }
+
+    /// [`MergedPrelude`]: the stretch's list, with its fills recorded last,
+    /// closed and put in `lists`, kept until submission `number` has
+    /// finished (with the host copies its fills read).
+    fn flush_prelude(&self, number: u64, merged: &mut Option<MergedPrelude>, lists: &mut Vec<Option<ID3D12CommandList>>) {
+        let Some(MergedPrelude { small, fills }) = merged.take() else {
+            return;
+        };
+        let list = &small.1;
+        if !fills.is_empty() {
+            crate::cardzones::layer(list, false, "layer: preludes");
+            FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
+            let mut chunks: Vec<&ID3D12Resource> = Vec::new();
+            // SAFETY: an open list of ours; the scratch chunks are held by
+            // the title lists' steps and the host copies by the list kept.
+            unsafe {
+                // Behind what the flights' shaders wrote to the copies.
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }]);
+                for (chunk, at, shadow, from, len) in &fills {
+                    list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
+                    if !chunks.iter().any(|c| c.as_raw() == chunk.as_raw()) {
+                        chunks.push(chunk);
+                    }
+                }
+                let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
+                    .iter()
+                    .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ))
+                    .collect();
+                list.ResourceBarrier(&read);
+            }
+            crate::cardzones::layer_close(list);
+        }
+        // SAFETY: an open list of ours.
+        match unsafe { list.Close() }.and_then(|()| list.cast::<ID3D12CommandList>()) {
+            Ok(closed) => {
+                COALESCED[0].fetch_add(1, Ordering::Relaxed);
+                lists.push(Some(closed));
+            }
+            Err(e) => fail(format_args!("a coalesced submission prelude did not close ({e})")),
+        }
+        let held = fills.into_iter().map(|(_, _, shadow, _, _)| shadow).collect();
+        keep_small(number, small, held);
     }
 
     /// Ahead of submission `number`'s lists, and of the card's other copies
@@ -11660,6 +11748,9 @@ impl Host {
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
+        // [`MergedPrelude`]: not when each list runs and is timed on its own.
+        let coalesce = crate::perf_flags::coalesce_preludes() && !timing_on();
+        let mut merged: Option<MergedPrelude> = None;
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
@@ -11691,13 +11782,34 @@ impl Host {
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             firsts.push(lists.len());
             let repeat = list.repeat();
-            if repeat.again
-                && repeat.syncs
-                && let Some(sync) = self.sync_list(this_submission)
-            {
-                lists.push(Some(sync));
+            if repeat.again && repeat.syncs {
+                let recorded = coalesce
+                    && self.merged_prelude(&mut merged).is_some_and(|m| {
+                        let list = &m.small.1;
+                        crate::cardzones::layer(list, false, "layer: title's waits for earlier work, recorded again");
+                        let ok = crate::barriers::sync_on(list).is_ok();
+                        crate::cardzones::layer_close(list);
+                        ok
+                    });
+                if recorded {
+                    COALESCED[1].fetch_add(1, Ordering::Relaxed);
+                } else if let Some(sync) = self.sync_list(this_submission) {
+                    // (A list of its own: the stretch's goes first.)
+                    self.flush_prelude(this_submission, &mut merged, &mut lists);
+                    lists.push(Some(sync));
+                }
             }
-            if let Some(prelude) = list.prelude(&mut noted) {
+            if coalesce {
+                let fills = list.take_card_fills(&mut noted);
+                if !fills.is_empty() {
+                    if let Some(m) = self.merged_prelude(&mut merged) {
+                        COALESCED[1].fetch_add(1, Ordering::Relaxed);
+                        m.fills.extend(fills);
+                    } else if let Some(prelude) = list.prelude_of(fills) {
+                        lists.push(Some(prelude));
+                    }
+                }
+            } else if let Some(prelude) = list.prelude(&mut noted) {
                 lists.push(Some(prelude));
             }
             crate::cardzones::layers_before(i, queue);
@@ -11722,6 +11834,8 @@ impl Host {
                 crate::cardzones::discard(list);
                 crate::hudless::submitted(list.take_hudless());
             } else {
+                // The stretch's prelude, just ahead of it.
+                self.flush_prelude(this_submission, &mut merged, &mut lists);
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
@@ -11735,9 +11849,12 @@ impl Host {
             // the write counts from there, not from the end of the flight.
             groups_of.push(ends.len());
             if late && list.ends_at_write() {
+                // A group ends here: the stretch's prelude goes in it.
+                self.flush_prelude(this_submission, &mut merged, &mut lists);
                 ends.push(lists.len());
             }
         }
+        self.flush_prelude(this_submission, &mut merged, &mut lists);
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
@@ -12982,9 +13099,22 @@ impl HostList {
     /// fills done on the card ([`fill_late`]), if it has any. What it
     /// reads goes into `noted`.
     fn prelude(&self, noted: &mut PreludeNotes) -> Option<ID3D12CommandList> {
-        let _zone = larp_tracy::zone!("list prelude");
+        let fills = self.take_card_fills(noted);
+        self.prelude_of(fills)
+    }
+
+    /// The fills done on the card ahead of this list ([`HostList::prelude`]),
+    /// taken; what they read goes into `noted`.
+    fn take_card_fills(&self, noted: &mut PreludeNotes) -> Vec<CardFill> {
         let fills = std::mem::take(&mut *self.card_fills.lock().unwrap_or_else(|e| e.into_inner()));
         noted.read.extend(fills.iter().map(|(_, _, shadow, _, _)| std::sync::Arc::as_ptr(shadow) as usize));
+        fills
+    }
+
+    /// [`HostList::prelude`] for fills already taken: recorded on the list's
+    /// own prelude list.
+    fn prelude_of(&self, fills: Vec<CardFill>) -> Option<ID3D12CommandList> {
+        let _zone = larp_tracy::zone!("list prelude");
         if fills.is_empty() {
             return None;
         }

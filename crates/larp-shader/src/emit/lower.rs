@@ -16793,8 +16793,18 @@ mod int_image_load_tests {
         // program as wave64, whose lanes count to 63. Without it lanes 32 to 63
         // all get 32, and glass that dithers by lane number shows bands.
         let ands = |wave64, lo, hi| dxil_ands(&emit_lane_number_ps(wave64, lo, hi));
+        // With `opt::INT_RANGE` alone the masked lane (0 to 31) needs no mask
+        // of its own as a shift amount (`m31` of the count below), so the low
+        // half has as many `and`s as wave64 (whose shift amount keeps its
+        // mask). With `opt::IDIOMS` the count of the mask is the clamped lane
+        // itself, with no shift at all: the console-lane mask is the one
+        // `and` more again.
+        let passes = super::super::shader_opt();
+        let int_range = passes & super::super::bitcode::opt::INT_RANGE != 0;
+        let idioms = passes & super::super::bitcode::opt::IDIOMS != 0;
         let (wave32, wave64) = (ands(false, true, false), ands(true, true, false));
-        assert_eq!(wave32, wave64 + 1, "`and`s, low half: wave32 {wave32}, wave64 {wave64}");
+        let low_extra = usize::from(!int_range || idioms);
+        assert_eq!(wave32, wave64 + low_extra, "`and`s, low half: wave32 {wave32}, wave64 {wave64}");
         // `v_mbcnt_hi_u32_b32 vN, -1, x` counts the lanes below from lane 32 on.
         // It takes the same lane, so in a wave32 program it is masked too (one
         // `and` more): no lane of the console's wave is past 31, and it adds
@@ -16805,7 +16815,8 @@ mod int_image_load_tests {
         // lane number is taken. Both instructions use the one masked lane: one
         // `and` more for the two of them.
         let (wave32, wave64) = (ands(false, true, true), ands(true, true, true));
-        assert_eq!(wave32, wave64 + 1, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
+        // (With `INT_RANGE`, the low half's count drops its mask as above.)
+        assert_eq!(wave32, wave64 + low_extra, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
     }
 
     /// A pixel program that interpolates a 16-bit input (attribute 0's x, at the
