@@ -197,6 +197,132 @@ pub(crate) struct Queued {
     pieces: u32,
 }
 
+/// Destination block size for coalescing: one staging cut covers this
+/// span of the card buffer, so overlapping/touching announcements (and,
+/// with a gap allowance, near ones) become one copy per dirty interval
+/// instead of one copy per announcement (~9,762 queued copies/frame in
+/// ~143 destination blocks, r3 census 2026-12-08).
+const COALESCE_BLOCK: u64 = 512 << 10;
+
+/// `LARP_HEAP_COALESCE_GAP`: unset/`off` = legacy one copy per
+/// announcement; a number = coalesce into destination blocks, merging
+/// dirty intervals whose gap is at most that many bytes. Gap 0 merges
+/// only overlapping/touching intervals: the destination union and the
+/// last-writer bytes are exactly the announced ones, so the picture is
+/// untouched by construction. Gap > 0 also copies the gap bytes (taken
+/// from title memory at merge time, never across a card's-own range):
+/// fewer copies, but a gap the card alone wrote outside the card's-own
+/// ranges would be overwritten -- a flagged picture risk, measured as
+/// its own arm, not a default.
+fn coalesce_gap() -> Option<u64> {
+    static GAP: OnceLock<Option<u64>> = OnceLock::new();
+    *GAP.get_or_init(|| {
+        let v = std::env::var("LARP_HEAP_COALESCE_GAP").ok()?;
+        let v = v.trim();
+        if v.is_empty() || v.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        match v.parse::<u64>() {
+            Ok(gap) if gap <= 65536 => {
+                tracing::info!(
+                    "parakeet: LARP_HEAP_COALESCE_GAP={gap}, fed-heap copies coalesced into {COALESCE_BLOCK}-byte destination blocks (gap {gap} bytes; 0 = exact announced union only)"
+                );
+                Some(gap)
+            }
+            _ => None,
+        }
+    })
+}
+
+/// `LARP_COALESCE_FAST=1`: the coalescing bookkeeping without the
+/// per-piece linear scans -- a slot table indexed by destination block
+/// instead of searching the block list for every announcement piece
+/// (~11,600 pieces/frame against ~143 blocks), and the card's-own
+/// ranges in destination offsets computed once instead of a fresh
+/// allocation per piece. Same blocks, same dirty intervals, same
+/// copies; only the lookup changes.
+fn coalesce_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_COALESCE_FAST").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "parakeet: coalesce fast lookup on (LARP_COALESCE_FAST=1): slot-indexed blocks, cached card's-own ranges"
+            );
+        }
+        on
+    })
+}
+
+/// Since the last frame line, coalescing: announcement pieces taken,
+/// blocks cut, dirty intervals emitted, gap bytes copied.
+static COALESCE_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// One destination block of the current send: a staging cut of
+/// [`COALESCE_BLOCK`] bytes whose layout mirrors the card buffer span
+/// `[start, start + COALESCE_BLOCK)`, and the merged dirty intervals
+/// inside it (destination offsets, sorted, apart by more than the gap).
+struct Block {
+    start: u64,
+    buffer: ID3D12Resource,
+    offset: u64,
+    arena: Option<usize>,
+    data: *mut u8,
+    dirty: Vec<(u64, u64)>,
+}
+
+// SAFETY: a block's mapping is written only under the feed's lock, as
+// the staging arenas are (`crate::staging`); D3D12 objects are
+// free-threaded.
+unsafe impl Send for Block {}
+
+/// Plans merging `[s, e)` into sorted disjoint `dirty` intervals with a
+/// gap allowance: returns `(lo, hi, merged, gaps)` where `dirty[lo..hi]`
+/// is replaced by `merged`, and `gaps` are the non-dirty spans inside
+/// `merged` that a merged copy would also write (to be filled first).
+/// A gap that meets a `blocked` span (the card's own ranges, in
+/// destination offsets) is never merged across.
+fn plan_merge(
+    dirty: &[(u64, u64)],
+    s: u64,
+    e: u64,
+    gap: u64,
+    blocked: &[(u64, u64)],
+) -> (usize, usize, (u64, u64), Vec<(u64, u64)>) {
+    let gap_blocked = |a: u64, b: u64| blocked.iter().any(|&(x, y)| x < b && a < y);
+    // First interval that could merge: its end is within `gap` before s,
+    // or it overlaps/touches [s, e).
+    let mut lo = dirty.partition_point(|&(_, end)| end.saturating_add(gap) < s);
+    // A blocked gap before s keeps the interval before it out.
+    while lo < dirty.len() && dirty[lo].1 < s && gap_blocked(dirty[lo].1, s) {
+        lo += 1;
+    }
+    let mut merged = (s, e);
+    let mut gaps = Vec::new();
+    let mut hi = lo;
+    while hi < dirty.len() {
+        let (a, b) = dirty[hi];
+        if a > merged.1.saturating_add(gap) {
+            break;
+        }
+        if a > merged.1 && gap_blocked(merged.1, a) {
+            break;
+        }
+        if a > merged.1 {
+            gaps.push((merged.1, a));
+        } else if merged.0 > b {
+            gaps.push((b, merged.0));
+        }
+        merged.0 = merged.0.min(a);
+        merged.1 = merged.1.max(b);
+        hi += 1;
+    }
+    // The interval just before lo may still touch/overlap via a chain
+    // the partition skipped only when gap=0 and it ends before s: then
+    // end+0 < s means it cannot merge. Nothing more to do.
+    (lo, hi, merged, gaps)
+}
+
 /// The card buffer and what it is of.
 struct Heap {
     /// Title memory `[start, end)`: the heap's title buffer.
@@ -218,6 +344,17 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    /// Coalescing blocks for the current send ([`coalesce_gap`]): one
+    /// staging cut per destination block, announced bytes written at
+    /// their destination offset inside it, dirty intervals merged.
+    blocks: Vec<Block>,
+    /// With [`coalesce_fast`]: destination block number
+    /// (`start / COALESCE_BLOCK`) to its index in `blocks`, cleared at
+    /// each drain. Empty on the legacy lookup path.
+    block_slots: Vec<Option<usize>>,
+    /// With [`coalesce_fast`]: the card's-own ranges in destination
+    /// offsets for heap start `.0`, recomputed when either changes.
+    blocked_cache: Option<(usize, Vec<(u64, u64)>)>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -238,6 +375,9 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
+    blocks: Vec::new(),
+    block_slots: Vec::new(),
+    blocked_cache: None,
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -386,6 +526,11 @@ impl Feed {
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        if self.heap.is_some()
+            && let Some(gap) = coalesce_gap()
+        {
+            return self.queue_coalesced(start, from, to, gap, made);
+        }
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
@@ -403,6 +548,163 @@ impl Feed {
         take(from, data, to - from);
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
+    }
+}
+
+impl Feed {
+    /// Coalescing path of [`Feed::queue`]: title bytes `[from, to)` are
+    /// written into destination blocks at their card-buffer offset, so
+    /// overlapping announcements overwrite in staging (last writer wins,
+    /// as queued copies in order would) and the send emits one copy per
+    /// merged dirty interval. Blocks for the whole piece are cut first:
+    /// `Err` leaves only empty blocks behind, nothing taken, so the
+    /// caller's retry redoes the piece whole.
+    fn queue_coalesced(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        gap: u64,
+        made: &mut Option<Made>,
+    ) -> Result<(), Want> {
+        let (dest_from, dest_to) = ((from - start) as u64, (to - start) as u64);
+        // Cut every block this piece touches first.
+        let fast = coalesce_fast();
+        let mut at = dest_from;
+        while at < dest_to {
+            let block_start = at / COALESCE_BLOCK * COALESCE_BLOCK;
+            let slot = (block_start / COALESCE_BLOCK) as usize;
+            let known = if fast {
+                self.block_slots.get(slot).is_some_and(|s| s.is_some())
+            } else {
+                self.blocks.iter().any(|b| b.start == block_start)
+            };
+            if !known {
+                let Piece { buffer, offset, data, arena } =
+                    self.staging.cut_from(COALESCE_BLOCK, made)?;
+                if fast {
+                    if self.block_slots.len() <= slot {
+                        self.block_slots.resize(slot + 1, None);
+                    }
+                    self.block_slots[slot] = Some(self.blocks.len());
+                }
+                self.blocks.push(Block { start: block_start, buffer, offset, arena, data, dirty: Vec::new() });
+                COALESCE_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                QUEUED.store(true, Ordering::Release);
+            }
+            at = block_start + COALESCE_BLOCK;
+        }
+        // The card's own ranges in destination offsets: gaps meeting
+        // them are never merged across. On the fast path the list is
+        // cached in the feed (taken out here so the blocks can be
+        // borrowed mutably, restored below); it is recomputed only
+        // when the heap start or the ranges themselves change.
+        let mut blocked_taken: Option<(usize, Vec<(u64, u64)>)> = None;
+        let blocked_owned: Vec<(u64, u64)>;
+        let blocked: &[(u64, u64)] = if fast {
+            if !matches!(&self.blocked_cache, Some((at, _)) if *at == start) {
+                let ranges = self
+                    .cards_own
+                    .iter()
+                    .filter(|&&(_, b)| b > start)
+                    .map(|&(a, b)| ((a.max(start) - start) as u64, (b.max(start) - start) as u64))
+                    .collect();
+                self.blocked_cache = Some((start, ranges));
+            }
+            blocked_taken = self.blocked_cache.take();
+            &blocked_taken.as_ref().expect("cache just filled").1
+        } else {
+            blocked_owned = self
+                .cards_own
+                .iter()
+                .filter(|&&(_, b)| b > start)
+                .map(|&(a, b)| ((a.max(start) - start) as u64, (b.max(start) - start) as u64))
+                .collect();
+            &blocked_owned
+        };
+        let mut at = dest_from;
+        while at < dest_to {
+            let block_start = at / COALESCE_BLOCK * COALESCE_BLOCK;
+            let seg_end = dest_to.min(block_start + COALESCE_BLOCK);
+            let idx = if fast {
+                self.block_slots[(block_start / COALESCE_BLOCK) as usize].expect("block cut above")
+            } else {
+                self.blocks.iter().position(|b| b.start == block_start).expect("block cut above")
+            };
+            // Announced bytes into the block at their destination offset.
+            let src = start + at as usize;
+            let len = (seg_end - at) as usize;
+            // SAFETY: inside the block's staging cut, under the feed lock.
+            let dst = unsafe { self.blocks[idx].data.add((at - block_start) as usize) };
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut self.model {
+                let beside = &mut model[at as usize..seg_end as usize];
+                take(src, beside.as_mut_ptr(), len);
+                // SAFETY: staging cut, apart from the model.
+                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, len) };
+            } else {
+                take(src, dst, len);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            take(src, dst, len);
+            // Merge the dirty interval, filling any merged gap from
+            // title memory (gap 0: no gaps, exact announced union).
+            let (lo, hi, merged, gaps) = plan_merge(&self.blocks[idx].dirty, at, seg_end, gap, blocked);
+            for (g_from, g_to) in gaps {
+                let g_len = (g_to - g_from) as usize;
+                // SAFETY: gap lies inside this block's span and staging cut.
+                let g_dst = unsafe { self.blocks[idx].data.add((g_from - block_start) as usize) };
+                #[cfg(feature = "diagnostics")]
+                if let Some(model) = &mut self.model {
+                    let beside = &mut model[g_from as usize..g_to as usize];
+                    take(start + g_from as usize, beside.as_mut_ptr(), g_len);
+                    // SAFETY: staging cut, apart from the model.
+                    unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), g_dst, g_len) };
+                } else {
+                    take(start + g_from as usize, g_dst, g_len);
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                take(start + g_from as usize, g_dst, g_len);
+                COALESCE_COUNTS[3].fetch_add(g_to - g_from, Ordering::Relaxed);
+            }
+            let dirty = &mut self.blocks[idx].dirty;
+            dirty.splice(lo..hi, [merged]);
+            at = seg_end;
+        }
+        if blocked_taken.is_some() {
+            self.blocked_cache = blocked_taken;
+        }
+        COALESCE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Drains everything queued for submission `number`: legacy copies
+    /// first (the first fill, queued before any announcement), then one
+    /// copy per coalesced dirty interval. Each staging cut is taken by
+    /// `number` exactly once.
+    fn drain(&mut self, number: u64) -> Vec<Queued> {
+        QUEUED.store(false, Ordering::Release);
+        let mut queued = std::mem::take(&mut self.queued);
+        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| self.staging.taken(arena, number));
+        for slot in &mut self.block_slots {
+            *slot = None;
+        }
+        for block in std::mem::take(&mut self.blocks) {
+            self.staging.taken(block.arena, number);
+            for (s, e) in block.dirty {
+                COALESCE_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+                queued.push(Queued {
+                    buffer: block.buffer.clone(),
+                    offset: block.offset + (s - block.start),
+                    arena: block.arena,
+                    at: s,
+                    len: e - s,
+                    // The cut was already taken above, once.
+                    pieces: 0,
+                });
+            }
+        }
+        queued
     }
 }
 
@@ -733,7 +1035,11 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    let mut feed = feed();
+    if feed.cards_own != joined {
+        feed.cards_own = joined;
+        feed.blocked_cache = None;
+    }
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -1677,6 +1983,16 @@ pub(crate) fn line(frames: f64) {
         n(c[FAULTED]),
     );
     lie_line(frames);
+    if coalesce_gap().is_some() {
+        let c: [u64; 4] = std::array::from_fn(|i| COALESCE_COUNTS[i].swap(0, Ordering::Relaxed));
+        tracing::info!(
+            "parakeet: fed-heap coalescing per frame: {:.1} announcement pieces into {:.1} blocks, {:.1} copies emitted, {:.1} KB of gap bytes",
+            n(c[0]),
+            n(c[1]),
+            n(c[2]),
+            c[3] as f64 / 1e3 / frames,
+        );
+    }
 }
 
 /// How the copies of the sends since the last line lie in the card buffer
@@ -1772,14 +2088,13 @@ fn take_queued_pieces<T>(
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let (queued, buffer) = {
         let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        if feed.queued.is_empty() {
+        if feed.queued.is_empty() && feed.blocks.is_empty() {
+            QUEUED.store(false, Ordering::Release);
             return None;
         }
-        let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
-        let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
+        let buffer = feed.heap.as_ref()?.shadow.buffer.clone();
+        let queued = feed.drain(number);
+        (queued, buffer)
     };
     if crate::cardzones::times() {
         lie(&queued);
@@ -1794,14 +2109,13 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
     let (queued, buffer) = {
         let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        if feed.queued.is_empty() {
+        if feed.queued.is_empty() && feed.blocks.is_empty() {
+            QUEUED.store(false, Ordering::Release);
             return;
         }
-        let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
+        let Some(buffer) = feed.heap.as_ref().map(|h| h.shadow.buffer.clone()) else { return };
+        let queued = feed.drain(number);
+        (queued, buffer)
     };
     if crate::cardzones::times() {
         lie(&queued);
@@ -1892,6 +2206,70 @@ mod tests {
             let expected = old_outside(from, to, &skip);
             assert_eq!(got, expected, "from={from} to={to} skip={skip:?}");
             assert_eq!(got_into, expected);
+        }
+    }
+
+    #[test]
+    fn plan_merge_gap0_is_exact_announced_union() {
+        // Overlap and touch merge; a 1-byte gap does not.
+        let dirty = [(0, 100), (200, 300), (400, 500)];
+        let (lo, hi, merged, gaps) = plan_merge(&dirty, 90, 200, 0, &[]);
+        assert_eq!((lo, hi, merged), (0, 2, (0, 300)));
+        assert!(gaps.is_empty());
+        let (lo, hi, merged, gaps) = plan_merge(&dirty, 301, 399, 0, &[]);
+        assert_eq!((lo, hi, merged), (2, 2, (301, 399)));
+        assert!(gaps.is_empty());
+        // Fully inside an existing interval: union unchanged.
+        let (lo, hi, merged, gaps) = plan_merge(&dirty, 220, 260, 0, &[]);
+        assert_eq!((lo, hi, merged), (1, 2, (200, 300)));
+        assert!(gaps.is_empty());
+    }
+
+    #[test]
+    fn plan_merge_gap_fills_only_unblocked_gaps() {
+        let dirty = [(0, 100), (200, 300), (1000, 1100)];
+        // Gap 150 bridges the first two, reporting the gap to fill;
+        // the far interval stays apart.
+        let (lo, hi, merged, gaps) = plan_merge(&dirty, 120, 180, 150, &[]);
+        assert_eq!((lo, hi, merged), (0, 2, (0, 300)));
+        assert_eq!(gaps, [(100, 120), (180, 200)]);
+        // A blocked span in the gap (card's own) stops the merge.
+        let (lo, hi, merged, gaps) = plan_merge(&dirty, 120, 180, 150, &[(100, 120)]);
+        assert_eq!((lo, hi, merged), (1, 2, (120, 300)));
+        assert_eq!(gaps, [(180, 200)]);
+        let (lo, hi, merged, gaps) = plan_merge(&dirty, 120, 180, 150, &[(180, 200)]);
+        assert_eq!((lo, hi, merged), (0, 1, (0, 180)));
+        assert_eq!(gaps, [(100, 120)]);
+        // Randomized: gap 0 merged union == announced union, always.
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..500 {
+            let mut dirty: Vec<(u64, u64)> = Vec::new();
+            let mut covered = [false; 512];
+            for _ in 0..40 {
+                let a = next() % 480;
+                let b = (a + 1 + next() % 32).min(512);
+                for c in &mut covered[a as usize..b as usize] {
+                    *c = true;
+                }
+                let (lo, hi, merged, gaps) = plan_merge(&dirty, a, b, 0, &[]);
+                assert!(gaps.is_empty());
+                dirty.splice(lo..hi, [merged]);
+            }
+            let mut got = [false; 512];
+            for &(a, b) in &dirty {
+                for c in &mut got[a as usize..b as usize] {
+                    *c = true;
+                }
+            }
+            assert_eq!(got, covered);
+            // Sorted and apart.
+            assert!(dirty.windows(2).all(|w| w[0].1 < w[1].0));
         }
     }
 
