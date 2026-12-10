@@ -1,0 +1,21 @@
+# Play 2: prologue save. Cutscene (outdoors, NPCs, boat), then try to move and look around in whatever gameplay follows.
+30s press MENU
+34s press A
+40s press MENU
+44s press A
+320s stick l 0 1
+330s stick l 0 0
+330s stick r 0.3 0
+350s stick r 0 0
+350s stick l 0.5 1
+365s stick l 0 0
+365s stick r -0.3 0
+385s stick r 0 0
+385s stick l -0.5 1
+400s stick l 0 0
+400s stick r 0.2 0
+430s stick r 0 0
+430s stick l 0 1
+460s stick l 0 0
+460s stick r 0.3 0.1
+500s stick r 0 0

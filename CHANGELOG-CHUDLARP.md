@@ -1,0 +1,68 @@
+# ChudLarp changelog
+
+Versions are `MAJOR.MINOR.PATCH` (see CHUDLARP.md §1). Benchmarks use base fps with FG 2x and 3 minutes in the world, on a 9800X3D + RTX 4060 8 GB at 1080p with DLSS 0.58 preset M.
+
+## v1.0.0 — 2026-12-11 (first public release; internal NEXT18)
+- Same code as 0.17.0, rebuilt with a fresh PGO profile (city + prologue). Stale-profile warnings went from 157 to 0.
+- City 35.5 / 36.1 fps, GPU 12.7 ms, p99 31.6 ms. Prologue 42.3, lows 30.7.
+- Added the guide (CHUDLARP.md), a launcher template, controls.ini, and the benchmark and PGO scripts.
+
+## v0.17.0 — 2026-12-11 (NEXT17)
+- Added #5449: mesh shaders run as one wave of 32 on NVIDIA.
+- Added #5693: alias pool tile-mapped, about 300 MB less VRAM.
+- With RT at default: city 34.2 → 35.0 avg, GPU 14.1 → 12.8 ms. Prologue 42.0.
+
+## v0.16.0 — 2026-12-11 (NEXT16)
+- Restored the Parakeet fed-heap coalescing over upstream #936 (city CPU prep 2.6 → 1.7 ms).
+- Added #5694: 1080p interface targets on 8 GB cards.
+- City GPU 14.7 → 13.9 ms.
+- Recommended settings now have ray tracing back at default (measured cost about 0).
+
+## v0.15.0 — 2026-12-11 (NEXT15)
+- Merged larpcity main 712074e (100 commits): FG pacing (#5629, #5673), thread-affine allocators (#5573), root SRV flags (#5497), wheel radial panels (#5304), right-stick keys (#5471).
+- City p99 37.7 → 31.9 ms.
+
+## v0.14.0 — 2026-12-11 (NEXT14)
+- Added F11 soft triggers: mouse-button triggers ease over 0.5 s, for "release slowly" prompts.
+
+## v0.13.0 — 2026-12-10 (NEXT13)
+- Merged larpcity main b020a17 (audio fixes, prompt icons, TLS/PE and sprite fixes).
+
+## v0.12.0 — 2026-12-10 (NEXT12)
+- Weapon wheel: the mouse moves around the wheel, scroll cycles the options inside a slot, and left-click picks.
+
+## v0.11.0 — 2026-12-10 (NEXT11)
+- Merged main d6fd79f (save manifest, DirectStorage fixes).
+- Added #5362 (faster warm start), #5305 (3D texture mips) and #5349 (lighter input thread).
+
+## v0.10.0 — 2026-12-10 (NEXT10)
+- Wheel follows a mouse pointer.
+- Added the `LARP_SAVE_TRACE` diagnostics.
+
+## v0.9.0 — 2026-12-10 (NEXT9)
+- Added 16 VODKA hand-written replacement shaders.
+- City 33.8 → 34.3, p99 31.8 ms.
+
+## v0.8.0 — 2026-12-10 (NEXT8)
+- Fat LTO plus PGO.
+- Parakeet NVIDIA shader-cache working-set trimmer (23.8 → 9.3 GB).
+- Added own `LARP_F16_RTZ_NATIVE` (off).
+- Prologue lows 27.1 → 29.3, p99 35.6 → 32.2 ms.
+
+## v0.7.0 — 2026-12-10 (NEXT7)
+- Added #3656 (native f16 on NVIDIA), #3765 (RT shadow rays) and #4241 (texture barriers), plus 11 CPU and streaming PRs.
+- City 34.2 / 35.5, GPU 13.5 ms.
+
+## v0.6.0 — 2026-12-10 (NEXT6)
+- Added #5136 `LARP_IEEE_MUL` (GPU 16.8 → 14.0 ms), #4573, #5119, #4834 and #5006.
+- Added Parakeet copy coalescing (CPU prep 4.9 → 1.5 ms) and the Warp DLSS colour clamp.
+- City 31.2 → 33.8.
+
+## v0.5.0 — 2026-12-10 (NEXT5)
+- Updated to the larpcity 1.3.0 line plus main 948acdd, with v1.3.1 fixes and #4914.
+- City 31.3.
+
+## v0.3.0 / v0.2.0 / v0.1.0 — 2026-12-08..09 (NEXT3 / NEXT2 / NEXT)
+- First custom builds on larpcity main: present-wait (#433 fix), #2811, translator PRs, and the menu keyboard controls (Space = select, arrow tabs, phone arrows).
+- #3251 found to cost 15% and reverted.
+- v0.4.0 (NEXT4) was never run.

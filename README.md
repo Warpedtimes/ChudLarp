@@ -1,4 +1,7 @@
-# LarpCity (`larp`)
+# ChudLarp (fork of LarpCity `larp`)
+
+> **This is ChudLarp v1.0.0**, a benchmarked performance fork of LarpCity. Start with **[CHUDLARP.md](CHUDLARP.md)** (what's in it, what works and what doesn't, settings, numbers) and [CHANGELOG-CHUDLARP.md](CHANGELOG-CHUDLARP.md). The rest of this README is upstream's.
+
 
 [![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/larpcity/larp?label=latest%20stable)](https://github.com/larpcity/larp/releases/latest)
