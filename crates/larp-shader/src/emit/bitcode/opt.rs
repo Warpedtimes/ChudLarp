@@ -102,7 +102,7 @@ pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | COALESCE |
 pub const ALL: u32 = MODULE | FIRST;
 /// Passes left out when `LARP_SHADER_OPT` is unset (each still has its own
 /// switch, `emit::OPT_SWITCHES`).
-pub const DEFAULT_OFF: u32 = 0;
+pub const DEFAULT_OFF: u32 = INT_RANGE | GUARDS | IDIOMS;
 /// The passes over the module that walk it with [`Module::merge`].
 const MERGING: u32 = FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS;
 
