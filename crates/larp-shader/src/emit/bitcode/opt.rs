@@ -3259,7 +3259,7 @@ impl Module {
     fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
         match &self.insts[i as usize].op {
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
-            Op::Call(f, _) => self.class(effects, i) == Effect::Writes,
+            Op::Call(..) => self.class(effects, i) == Effect::Writes,
             _ => false,
         }
     }
