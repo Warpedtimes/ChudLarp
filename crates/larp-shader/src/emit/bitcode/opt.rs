@@ -3439,7 +3439,7 @@ mod tests {
         assert!(ref_map.is_empty());
     }
 
-    fn build_random_module(seed: u64) -> Module {
+    pub(super) fn build_random_module(seed: u64) -> Module {
         let mut rng = seed ^ 0x517c_c1b7_2722_0a95;
         let mut next = || {
             rng ^= rng << 13;
@@ -5135,7 +5135,7 @@ mod legacy_mul_fold_tests {
     #[test]
     fn optimise_single_pass_flags_do_not_panic() {
         for flag in [DEAD, FOLD, FIRST, 0] {
-            let mut m = build_random_module(7);
+            let mut m = super::tests::build_random_module(7);
             m.optimise(flag);
             m.write();
         }
@@ -5144,7 +5144,7 @@ mod legacy_mul_fold_tests {
     #[test]
     fn optimise_is_idempotent_with_cfg_simplification() {
         for seed in 0..30u64 {
-            let mut m = build_random_module(seed);
+            let mut m = super::tests::build_random_module(seed);
             m.optimise(ALL);
             let b1 = m.write();
             m.optimise(ALL);

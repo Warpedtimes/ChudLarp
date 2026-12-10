@@ -2883,6 +2883,8 @@ mod gpu {
     fn round_toward_zero_f16_stays_on_the_bits() {
         let (_, ops) = super::super::shader::recording(|| build_valu_cs(&[vop2(0x02f, 0, vgpr(1), 2)]));
         assert!(!ops.iter().any(|o| o == "unary.f32"), "{ops:?}");
+    }
+
     #[test]
     fn scoped_reachability_witness() {
         let plain: Vec<u32> = Vec::new();

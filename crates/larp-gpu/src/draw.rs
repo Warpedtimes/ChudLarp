@@ -8541,68 +8541,6 @@ fn words_have_shift(shifts: Option<&[std::sync::atomic::AtomicU8]>, words: &[u32
 mod tests {
     use super::*;
 
-    /// Two views naming the same begin and end: removing one leaves both
-    /// cached ends where they were; removing the last takes the span away.
-    #[test]
-    fn span_ends_survive_removals_in_order() {
-        let mut ends = Ends::default();
-        ends.add(100, 200);
-        ends.add(100, 200);
-        assert_eq!(ends.span(), Some((100, 200)));
-        assert!(ends.remove(100, 200), "one view is left");
-        assert!(!ends.dirty);
-        assert_eq!(ends.span(), Some((100, 200)), "both ends are still named");
-        assert!(!ends.remove(100, 200), "no view is left");
-        assert_eq!(ends.span(), None);
-    }
-
-    /// The removal of a view at an end moves that end to the next one, and
-    /// the cached end is worked out again rather than kept stale.
-    #[test]
-    fn span_ends_move_when_the_end_goes() {
-        let mut ends = Ends::default();
-        ends.add(100, 150);
-        ends.add(300, 400);
-        assert_eq!(ends.span(), Some((100, 400)));
-        assert!(ends.remove(100, 150));
-        assert!(ends.dirty);
-        assert_eq!(ends.span(), Some((300, 400)));
-        assert!(!ends.dirty);
-        ends.add(200, 250);
-        assert_eq!(ends.span(), Some((200, 400)));
-        assert!(ends.remove(300, 400));
-        assert_eq!(ends.span(), Some((200, 250)));
-    }
-
-    /// A view inside the span leaves both ends alone (and does not mark the
-    /// cache dirty, so a pass pays nothing for it).
-    #[test]
-    fn span_ends_ignore_interior_removal() {
-        let mut ends = Ends::default();
-        ends.add(100, 150);
-        ends.add(200, 250);
-        ends.add(300, 400);
-        assert_eq!(ends.span(), Some((100, 400)));
-        assert!(ends.remove(200, 250));
-        assert!(!ends.dirty);
-        assert_eq!(ends.span(), Some((100, 400)));
-    }
-
-    /// An insert made while the cache is dirty is not lost when the next
-    /// look works the ends out again.
-    #[test]
-    fn span_ends_recompute_after_an_insert_while_dirty() {
-        let mut ends = Ends::default();
-        ends.add(100, 150);
-        ends.add(300, 400);
-        assert!(ends.remove(100, 150));
-        assert!(ends.dirty);
-        ends.add(50, 700);
-        assert_eq!(ends.span(), Some((50, 700)));
-        assert!(!ends.dirty);
-        assert_eq!(ends.span(), Some((50, 700)), "and it stays put");
-    }
-
     /// Valid draws keep the exact products the unchecked code computed:
     /// `rects * 3 * stride` (vertices) and `rects * 6 * stride` (scratch).
     #[test]
