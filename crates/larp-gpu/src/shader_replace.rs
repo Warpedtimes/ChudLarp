@@ -198,6 +198,8 @@ static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 pub(crate) fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&[u8::from(switched_off())]);
+    // Which retired replacements are kept ([`RETIRED`]): the files read differ with it.
+    hash.update(&retired_policy().to_le_bytes());
     match FOLDER.get() {
         None => {
             hash.update(b"unopened");
@@ -449,6 +451,18 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     paths.sort();
     // The names as this pass saw them, for the warning below (no second listing).
     let names = file_names(&paths);
+    let (retired_paths, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths
+        .into_iter()
+        .partition(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(retired));
+    for path in &retired_paths {
+        if path.extension().is_some_and(|e| e == "dxil") {
+            tracing::info!(
+                file = %path.display(),
+                "shader replacement retired (a picture fault on NVIDIA); the translation is used ({})",
+                retired_switch(path.file_name().and_then(|n| n.to_str()).unwrap_or_default()).unwrap_or("-")
+            );
+        }
+    }
     let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
@@ -597,6 +611,81 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             file.counted = Some(Box::new(counted));
         }
     }
+}
+
+/// Hand-written graphics-stage replacements that are not used unless their
+/// switch is on: the translation (the console's arithmetic) draws them.
+/// The `.dxil` and its `.views` / `.interface` are all skipped, so a package
+/// that still ships the files changes nothing.
+///
+/// - `LARP_REPLACE_VODKA_GRAPHICS=1`: eight of VODKA's sixteen
+///   (skuza-oss/vodka 2f9146f8 here). VODKA itself retired them in v0.5.0
+///   (its issues #109, #123, #31, #63, #80; `shader_replace.rs` `RETIRED`):
+///   their user-data reads name fixed root-constant rows, which skips the
+///   NVIDIA `USER_ZERO` fix (larpcity #2811, `larp_shader::emit::USER_ZERO`),
+///   so NVIDIA's stale root constants come back in these pixel and mesh
+///   programs: black or grey objects, red foliage flicker and trees swapping
+///   models. The foliage pair were also written for VODKA's foliage mesh
+///   replacements (retired in its v0.4.9 for vertex explosions), which no
+///   build here has. They are the G-buffer of buildings, roads, vehicles and
+///   props (43e24028), terrain (43fc2af1), foliage (64ea0f34, 6539386a),
+///   hair (2d0cace6), the depth-of-field composite (456f02b5) and ped meshes
+///   (f841ad74, 5bd95fde).
+const RETIRED: &[(&str, &str)] = &[
+    ("43e24028d4a1faef.pixel", "LARP_REPLACE_VODKA_GRAPHICS"),
+    ("43fc2af1f70920f1.pixel", "LARP_REPLACE_VODKA_GRAPHICS"),
+    ("64ea0f3428db6a24.pixel", "LARP_REPLACE_VODKA_GRAPHICS"),
+    ("6539386abadf88c7.pixel", "LARP_REPLACE_VODKA_GRAPHICS"),
+    ("2d0cace65bc05bb2.pixel", "LARP_REPLACE_VODKA_GRAPHICS"),
+    ("456f02b52910aabc.pixel", "LARP_REPLACE_VODKA_GRAPHICS"),
+    ("f841ad74ec6e7367.mesh", "LARP_REPLACE_VODKA_GRAPHICS"),
+    ("5bd95fdec765c0d6.mesh", "LARP_REPLACE_VODKA_GRAPHICS"),
+];
+
+/// The switches of [`RETIRED`], each once.
+fn retired_switches() -> Vec<&'static str> {
+    let mut switches: Vec<&'static str> = RETIRED.iter().map(|&(_, s)| s).collect();
+    switches.dedup();
+    switches
+}
+
+/// Which of [`retired_switches`] are on, one bit each (read once).
+fn retired_policy() -> u32 {
+    static POLICY: OnceLock<u32> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        retired_switches()
+            .iter()
+            .enumerate()
+            .filter(|&(_, s)| larp_core::switch::on(s))
+            .fold(0, |bits, (i, _)| bits | 1 << i)
+    })
+}
+
+/// The switch that brings back the retired replacement file `name`
+/// (`<hash>.<stage>.<extension>`), if it is one.
+fn retired_switch(name: &str) -> Option<&'static str> {
+    RETIRED
+        .iter()
+        .find(|(r, _)| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
+        .map(|&(_, s)| s)
+}
+
+/// Whether file `name` is of a retired replacement whose switch is off.
+fn retired(name: &str) -> bool {
+    retired_switch(name).is_some_and(|s| {
+        let bit = retired_switches().iter().position(|&x| x == s).unwrap_or(0);
+        retired_policy() & 1 << bit == 0
+    })
+}
+
+#[test]
+fn retired_replacements_match_whole_names_only() {
+    assert_eq!(retired_switch("43e24028d4a1faef.pixel.dxil"), Some("LARP_REPLACE_VODKA_GRAPHICS"));
+    assert_eq!(retired_switch("f841ad74ec6e7367.mesh.views"), Some("LARP_REPLACE_VODKA_GRAPHICS"));
+    assert_eq!(retired_switch("43e24028d4a1faef.pixelx.dxil"), None);
+    assert_eq!(retired_switch("43e24028d4a1faef.compute.dxil"), None);
+    assert_eq!(retired_switch("7c649c422f6208e4.pixel.dxil"), None);
+    assert_eq!(retired_switch("940c2635dc1312f4.compute.dxil"), None);
 }
 
 /// The file names of `paths` (those that are not valid Unicode left out).
