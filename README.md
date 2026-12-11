@@ -8,12 +8,27 @@ Every change in this fork was measured before it went in. Anything that cost fps
 
 ## Results
 
-Measured on an RTX 4060 8 GB with a Ryzen 7 9800X3D at 1080p: DLSS 0.58 preset M, frame generation 2x, ray tracing at default. Figures are base fps over 3 minutes in the world.
+Measured on an RTX 4060 8 GB with a Ryzen 7 9800X3D at 1080p: DLSS 0.58 preset M, frame generation 2x, ray tracing at default. Figures are base fps (before frame generation) over 3 minutes in the world.
 
-| | City | Prologue |
-|---|---|---|
-| Starting point (v0.5) | 31.3 fps, GPU 16.8 ms | 37.7 fps |
-| **ChudLarp v1.0.0** | **35.5 fps, GPU 12.7 ms** | **42.3 fps, lows 30.7** |
+| | City | Prologue | Day save |
+|---|---|---|---|
+| Starting point (v0.5) | 31.3 fps, GPU 16.8 ms | 37.7 fps | |
+| ChudLarp v1.0.0 | 35.5 fps, GPU 12.7 ms | 42.3 fps, lows 30.7 | |
+| **ChudLarp v2.0.0** | | | **35.2 fps, lows 25.4** |
+
+### Compared with default larp (estimate)
+
+We never benchmarked stock larpcity larp on the same scenes, so this comparison is an estimate from other people's reports, not a measurement.
+
+| RTX 4060, 1080p | Base fps | Ray tracing | Source |
+|---|---|---|---|
+| Default larp (larpcity / CNF) | about 24–30 | off | Community self-reports collected by [cnfgta.com](https://cnfgta.com/cnf-larp-rtx-4060-rtx-5090-benchmarks) (DLSS Balanced) |
+| Default larp-based build, laptop 140 W | about 30, dips to 18–22 | not stated | [gamegpu](https://en.gamegpu.com/news/igry/grand-theft-auto-vi-protestirovali-na-noutbuke-s-geforce-rtx-4060-v-neofitsialnom-porte) |
+| **ChudLarp v2.0.0** (desktop) | **35.2** | **on (default)** | Our day-save runs above |
+
+**Rough estimate:** ChudLarp runs about **15–45% faster than default larp** on an RTX 4060, with ray tracing on instead of off. With frame generation 2x, the fps you see is about double the base figure.
+
+Treat this as a ballpark. The reports use different scenes, CPUs, upscaler settings and builds, the 4060 numbers above include laptops, and our CPU (9800X3D) is faster than most. The fair test is to run both builds on your own PC on the same save.
 
 ## What's inside
 
