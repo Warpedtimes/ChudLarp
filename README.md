@@ -54,6 +54,7 @@ Treat this as a ballpark. The reports use different scenes, CPUs, upscaler setti
   - a workflow for other builders and their agents to reuse.
 - **[CHANGELOG-CHUDLARP.md](CHANGELOG-CHUDLARP.md)** has every version and its numbers.
 - **[chudlarp/](chudlarp/)** holds the launcher template, the benchmark scripts and the PGO scripts.
+- **[chudlarp/claude/](chudlarp/claude/)** has our Claude Code skills for benchmarking, diagnosing runs (screenshots, contact sheets, key macros, stuck detection) and building, for other builders and their agents.
 - Upstream's original README is at [docs/README-larpcity.md](docs/README-larpcity.md).
 
 ## Quick start

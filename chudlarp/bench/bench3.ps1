@@ -72,6 +72,8 @@ $envs = [ordered]@{
 }
 $envs['LARP_INPUT_SCRIPT'] = Join-Path $here $Script
 foreach ($k in $Set.Keys) { $envs[$k] = $Set[$k] }
+# Clear LARP_* left in this PowerShell session by an earlier run (wb.ps1's preload set LARP_PRELOAD=1).
+Get-ChildItem env: | Where-Object { $_.Name -like 'LARP_*' -and -not $envs.Contains($_.Name) } | ForEach-Object { Remove-Item "env:$($_.Name)" }
 foreach ($k in $envs.Keys) { if ($envs[$k] -eq '') { Remove-Item "env:$k" -ErrorAction SilentlyContinue } else { Set-Item "env:$k" $envs[$k] } }
 
 $log = Join-Path $here "logs\$Name.log"
@@ -109,7 +111,8 @@ if ($warm.Elapsed.TotalSeconds -gt 28 -and -not $p.HasExited) {
 }
 $re = [regex]'fps, [\d.]+ ms/frame .*?\), (\d+) draws'
 $sw = [Diagnostics.Stopwatch]::StartNew()
-$world = 0; $shot = 0; $nextShot = 0
+$world = 0; $shot = 0; $nextShot = 0; $idleSince = $null; $unstick = 0
+$unstickKeys = @(@('Enter'), @('Space'), @('Enter','Enter'), @('F'), @('Esc','Enter'), @('Space','Space'))
 $peakWS = 0.0; $minFreeGB = 999.0
 while (-not $p.HasExited -and $sw.Elapsed.TotalSeconds -lt $MaxSeconds) {
     Start-Sleep -Seconds 5
@@ -120,8 +123,24 @@ while (-not $p.HasExited -and $sw.Elapsed.TotalSeconds -lt $MaxSeconds) {
     try {
         $fs = [IO.File]::Open("$log.err", 'Open', 'Read', 'ReadWrite'); $sr = New-Object IO.StreamReader($fs)
         $text = $sr.ReadToEnd(); $sr.Close()
-        foreach ($m in $re.Matches($text)) { if ([int]$m.Groups[1].Value -gt 1000) { $world++ } }
+        $ms = $re.Matches($text)
+        foreach ($m in $ms) { if ([int]$m.Groups[1].Value -gt 1000) { $world++ } }
+        # Stall: never in the world, nothing left to compile, a near-empty frame for 150 s.
+        $made = [regex]::Matches($text, '\((\d+) being made\)')
+        $idle = $world -eq 0 -and $ms.Count -gt 0 -and [int]$ms[$ms.Count - 1].Groups[1].Value -lt 100 -and (($made.Count -gt 0 -and [int]$made[$made.Count - 1].Groups[1].Value -eq 0) -or ($text -match 'every queued one is made' -and $sw.Elapsed.TotalSeconds -gt 90))
+        if ($idle) { if ($null -eq $idleSince) { $idleSince = $sw.Elapsed.TotalSeconds } } else { $idleSince = $null }
     } catch { }
+    # Stuck before the world with nothing compiling: unstick it with key macros (a picker, a
+    # prompt, a missed title press), a screenshot after each try; give up only when all fail.
+    if ($null -ne $idleSince -and $sw.Elapsed.TotalSeconds - $idleSince -gt 20) {
+        if ($unstick -lt $unstickKeys.Count) {
+            $try = $unstickKeys[$unstick]; $unstick++
+            $r = & (Join-Path $here 'keys.ps1') -Keys $try
+            & (Join-Path $here 'shot.ps1') -Out (Join-Path $here ("logs\{0}-stuck{1}.png" -f $Name, $unstick)) | Out-Null
+            "UNSTICK $unstick at $([int]$sw.Elapsed.TotalSeconds) s: $r"
+            $idleSince = $sw.Elapsed.TotalSeconds
+        } else { "STALL: stuck before the world after every unstick macro ($($unstickKeys.Count) tries)"; break }
+    }
     if ($Shots -gt 0 -and ($world -gt 0 -or $ShotsFromStart) -and $sw.Elapsed.TotalSeconds -ge $nextShot) {
         $shot++; $nextShot = $sw.Elapsed.TotalSeconds + $Shots
         & (Join-Path $here 'shot.ps1') -Out (Join-Path $here ("logs\{0}-shot{1:D2}.png" -f $Name, $shot)) | Out-Null
