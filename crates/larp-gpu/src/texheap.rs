@@ -128,7 +128,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let block = block_for(dedicated);
                     CHOSEN.store(block, std::sync::atomic::Ordering::Relaxed);
                     let mut allocator = std::ptr::null_mut();
-                    let residency_priority = i32::from(crate::residency::enabled());
+                    let residency_priority = i32::from(crate::residency::enabled_on(&host.device));
                     larp_d3d12ma_create(
                         host.device.as_raw(),
                         adapter.as_raw(),
