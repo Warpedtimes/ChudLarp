@@ -2,7 +2,7 @@
 
 ChudLarp is a performance-tuned fork of [larpcity/larp](https://github.com/larpcity/larp). It is the build one player has been tuning nightly, with every change benchmarked, plus everything learned along the way: what helped, what did nothing, what broke, and which changes clash.
 
-**Current version: v1.1.0.** It is based on larpcity `main` at `712074e` (2026-12-11). Branch: `chudlarp`. Tags: `vX.Y.Z`. History: [CHANGELOG-CHUDLARP.md](CHANGELOG-CHUDLARP.md).
+**Current version: v1.1.0.** It is based on larpcity `main` at `712074e` (2026-12-11). Branch: `chudlarp`. Tags: `chudlarp-vX.Y.Z` (v1.0.0 was tagged `v1.0.0`; upstream larpcity uses plain `vX.Y.Z`). History: [CHANGELOG-CHUDLARP.md](CHANGELOG-CHUDLARP.md).
 
 You can use it in two ways:
 
