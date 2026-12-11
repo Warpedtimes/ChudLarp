@@ -3734,6 +3734,7 @@ impl State {
         if !self.bind(list, p, false) {
             return false;
         }
+        crate::vrs::apply(list, p);
         if !self.input_buffers(list, p.slots, indexed) {
             return false;
         }

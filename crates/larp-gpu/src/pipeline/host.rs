@@ -596,6 +596,8 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// Its shading rate under `LARP_VRS` (`crate::vrs`), found at its first draw.
+    pub(crate) vrs: std::sync::OnceLock<u8>,
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -825,6 +827,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                vrs: std::sync::OnceLock::new(),
             });
         }
         let Some(g) = g else {
@@ -882,6 +885,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                vrs: std::sync::OnceLock::new(),
             });
         }
 
@@ -1028,6 +1032,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            vrs: std::sync::OnceLock::new(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

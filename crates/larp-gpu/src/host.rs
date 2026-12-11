@@ -4556,6 +4556,8 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    /// The shading rate last set on the list (`crate::vrs`; 0: 1x1).
+    pub(crate) vrs_now: std::sync::atomic::AtomicU8,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -9251,6 +9253,7 @@ impl Host {
                 list7,
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
+                vrs_now: std::sync::atomic::AtomicU8::new(0),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -13660,6 +13663,7 @@ impl HostList {
             for held in &self.held_lately {
                 held.store(0, Ordering::Relaxed);
             }
+            self.vrs_now.store(0, Ordering::Relaxed);
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
@@ -21523,6 +21527,7 @@ pub(crate) mod pix_test_support {
             list7,
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+            vrs_now: std::sync::atomic::AtomicU8::new(0),
             scratch: Mutex::default(),
             named: Mutex::default(),
             entries: Mutex::default(),
