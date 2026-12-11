@@ -19234,8 +19234,12 @@ impl Host {
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
-            let slot = if late() && !read_now {
-                let finished = FINISHED.load(Ordering::Acquire);
+            // On a present queue of its own (`crate::presentq`): the copy
+            // runs there (the swap chain's buffers are that queue's), its
+            // lists reused by that queue's fence.
+            let pq = crate::presentq::get();
+            let slot = if (late() && !read_now) || pq.is_some() {
+                let finished = pq.map_or_else(|| FINISHED.load(Ordering::Acquire), |q| q.completed());
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -19314,15 +19318,19 @@ impl Host {
             }
             crate::cardzones::layer_close(list);
             copy.close();
-            let flown = match slot {
-                Some(i) => {
+            let flown = match (slot, pq) {
+                (Some(i), Some(q)) => {
+                    p.ahead[i].1 = q.run(self, &copy.list);
+                    0
+                }
+                (Some(i), None) => {
                     let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
                         .chain(over.iter().map(|plane| std::ptr::from_ref(plane.0) as usize));
                     let flown = self.execute_own(copy, textures);
                     p.ahead[i].1 = flown;
                     flown
                 }
-                None => {
+                (None, _) => {
                     self.execute(&[copy]);
                     0
                 }
@@ -19342,7 +19350,11 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                presented(self.present_swap_chain(&p.swap_chain));
+                presented(if pq.is_some() {
+                    self.present_swap_chain_own(&p.swap_chain)
+                } else {
+                    self.present_swap_chain(&p.swap_chain)
+                });
                 if streamline {
                     crate::slfg::after_present();
                 }

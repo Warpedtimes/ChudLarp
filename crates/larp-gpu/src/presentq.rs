@@ -31,6 +31,8 @@ pub(crate) struct PresentQueue {
     /// Signalled on this queue, for [`PresentQueue::idle`].
     own: ID3D12Fence,
     own_value: AtomicU64,
+    /// Numbers and signals this queue's fence in order.
+    signalling: std::sync::Mutex<()>,
 }
 
 static PQ: OnceLock<Option<PresentQueue>> = OnceLock::new();
@@ -63,6 +65,7 @@ pub(crate) fn make(device: &ID3D12Device) -> Option<&'static PresentQueue> {
                     behind_value: AtomicU64::new(0),
                     own: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                     own_value: AtomicU64::new(0),
+                    signalling: std::sync::Mutex::new(()),
                 })
             })()
         };
@@ -100,13 +103,35 @@ impl PresentQueue {
         }
     }
 
-    /// Waits (at most two seconds) until all sent to this queue has run.
-    pub(crate) fn idle(&self) {
+    /// This queue's fence: the value reached.
+    pub(crate) fn completed(&self) -> u64 {
+        // SAFETY: our fence.
+        unsafe { self.own.GetCompletedValue() }
+    }
+
+    /// Signals this queue's fence behind what was sent to it: the value.
+    fn signal(&self) -> Option<u64> {
+        let _held = self.signalling.lock().unwrap_or_else(|e| e.into_inner());
         let value = self.own_value.fetch_add(1, Relaxed) + 1;
         // SAFETY: our fence on our queue.
-        if unsafe { self.queue.Signal(&self.own, value) }.is_err() {
-            return;
-        }
+        unsafe { self.queue.Signal(&self.own, value) }.ok().map(|()| value)
+    }
+
+    /// Runs `list` (closed; the present's copy into the swap chain's buffer)
+    /// on this queue behind the graphics queue's work so far: the fence value
+    /// behind it (0 if it did not run).
+    pub(crate) fn run(&self, host: &Host, list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList) -> u64 {
+        use windows::core::Interface;
+        self.after_graphics(host);
+        let Ok(list) = list.cast() else { return 0 };
+        // SAFETY: a closed list on our queue.
+        unsafe { self.queue.ExecuteCommandLists(&[Some(list)]) };
+        self.signal().unwrap_or(0)
+    }
+
+    /// Waits (at most two seconds) until all sent to this queue has run.
+    pub(crate) fn idle(&self) {
+        let Some(value) = self.signal() else { return };
         let until = Instant::now() + Duration::from_secs(2);
         // SAFETY: our fence.
         while unsafe { self.own.GetCompletedValue() } < value && Instant::now() < until {
