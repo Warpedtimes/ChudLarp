@@ -3203,10 +3203,15 @@ pub fn handle_window_message(
                 && !menu_open
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
             {
-                if wparam == 0x7A /* VK_F11 */ {
+                if wparam == 0x7A /* VK_F11 */
+                    // Local: Shift+F11 only; plain F11 is left to plugins (JoeyDial).
+                    && unsafe {
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10 /* VK_SHIFT */)
+                    } < 0
+                {
                     // Local: soft triggers (the gym's slow lower, and the like).
                     let next = !SOFT_TRIGGERS.fetch_xor(true, Ordering::SeqCst);
-                    tracing::info!(active = next, "mouse: soft triggers toggled (F11)");
+                    tracing::info!(active = next, "mouse: soft triggers toggled (Shift+F11)");
                     return true;
                 } else if wparam == 0x74 /* VK_F5 */ {
                     let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
@@ -3766,7 +3771,7 @@ fn wheel_scroll_trigger(notch: i32, invert: bool) -> Option<bool> {
 /// key is released, until the key really is released. `(picked, left_was_down)`.
 static WHEEL_PICK: Mutex<(bool, bool)> = Mutex::new((false, false));
 
-/// Local: F11 toggles soft triggers: a mouse button's on/off eases the
+/// Local: Shift+F11 toggles soft triggers: a mouse button's on/off eases the
 /// trigger in and out over `SOFT_TRIGGER_SECS` instead of snapping, so a
 /// hold-then-ease-off prompt (the gym bench's lower) can be met by letting go.
 static SOFT_TRIGGERS: AtomicBool = AtomicBool::new(false);
