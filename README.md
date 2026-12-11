@@ -14,7 +14,11 @@ Measured on an RTX 4060 8 GB with a Ryzen 7 9800X3D at 1080p: DLSS 0.58 preset M
 |---|---|---|---|
 | Starting point (v0.5) | 31.3 fps, GPU 16.8 ms | 37.7 fps | |
 | ChudLarp v1.0.0 | 35.5 fps, GPU 12.7 ms | 42.3 fps, lows 30.7 | |
+| ChudLarp v1.1.0 | 35.1–35.5 fps, lows 26–29 | 42.1 fps | |
+| VODKA v0.5.2 (built from source, same PC and scene) | 31.3 fps, lows 4.7 | | |
 | **ChudLarp v2.0.0** | | | **35.2 fps, lows 25.4** |
+
+VODKA was measured by us: we built v0.5.2 from source and ran it on the same city scene and PC as ChudLarp v1.1.0. On that run ChudLarp was about 13% faster, with far steadier 1% lows (26–29 vs 4.7). Newer VODKA versions (0.5.3–0.5.5) have not been benchmarked here yet.
 
 ### Compared with default larp (estimate)
 
