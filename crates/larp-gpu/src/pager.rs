@@ -2205,6 +2205,7 @@ mod tests {
         let cpu_epoch_before = CPU_SLOT_FREE.epoch(0);
         let gpu_epoch_before = GPU_SLOT_FREE.epoch(0);
 
+        let budget_waiters = RefusalKind::Budget.waiters().load(Ordering::SeqCst);
         let cpu_slot_waiter = spawn_parked_waiter(RefusalKind::CpuSlots(1), Duration::from_secs(5));
         let budget_waiter = spawn_parked_waiter(RefusalKind::Budget, Duration::from_millis(250));
 
@@ -2218,11 +2219,14 @@ mod tests {
 
         let _ = cpu_slot_waiter.join();  // the wake is the waiter thread leaving
 
-        let budget_waited = budget_waiter.join();
-        assert!(
-            budget_waited >= Duration::from_millis(120),
-            "slot-only free must not wake parked budget waiter early (waited {budget_waited:?})"
+        // The budget waiter is still parked: its epoch did not move and its waiter
+        // count says it is in the wait, not out of it. Its own timeout ends it.
+        assert_eq!(
+            RefusalKind::Budget.waiters().load(Ordering::SeqCst),
+            budget_waiters + 1,
+            "a slot-only free must leave the parked budget waiter waiting"
         );
+        let _ = budget_waiter.join();
 
         // Repeated slot churn on another thread inside the still-charged page must leave
         // the refusing thread's budget refusal streak throttled (not reset to 16 fresh retries).
@@ -2238,13 +2242,11 @@ mod tests {
         churner.join().expect("churn thread should join");
         assert_eq!(TEST_USED.load(Relaxed), PAGE as u64);
         assert_eq!(BUDGET_FREE.epoch(0), budget_epoch_before);
-        let streak_wait_start = Instant::now();
-        backoff_refusal_with(RefusalKind::Budget, Duration::from_millis(80));
-        let streak_waited = streak_wait_start.elapsed();
-        assert!(
-            streak_waited >= Duration::from_millis(45),
-            "slot-only churn on another thread must not reset budget refusal streak (waited {streak_waited:?})"
-        );
+        // Still throttled means it parks again: the hook that runs on the way into
+        // the wait says so, without a clock.
+        let parked = Cell::new(false);
+        backoff_refusal_with_hook(RefusalKind::Budget, Duration::from_millis(80), || parked.set(true));
+        assert!(parked.get(), "slot-only churn on another thread must not reset the budget refusal streak");
 
         // Companion case: freeing the last live slot (`map_b`) empties the 64 KiB page,
         // lowers `g_mem_stream_pool_used`, advances `BUDGET_FREE`, and wakes a parked
@@ -2312,6 +2314,7 @@ mod tests {
         let gpu1_epoch_before = GPU_SLOT_FREE.epoch(0);
 
         let cpu1_waiter = spawn_parked_waiter(RefusalKind::CpuSlots(1), Duration::from_secs(5));
+        let gpu1_waiters = RefusalKind::GpuSlots(1).waiters().load(Ordering::SeqCst);
         let gpu1_waiter = spawn_parked_waiter(RefusalKind::GpuSlots(1), Duration::from_millis(250));
 
         // Churning the single remaining slot on the pinned CPU page must wake 1-slot CPU
@@ -2338,20 +2341,21 @@ mod tests {
         assert!(CPU_SLOT_FREE.epoch(0) > cpu1_epoch_before, "CPU 1-slot churn must advance 1-slot CPU epoch");
 
         let _ = cpu1_waiter.join();  // the wake is the waiter thread leaving
-        let gpu1_waited = gpu1_waiter.join();
-        assert!(
-            gpu1_waited >= Duration::from_millis(120),
-            "CPU 1-slot churn must not wake parked GpuSlots(1) waiter early (waited {gpu1_waited:?})"
-        );
 
-        // The refusing thread's `GpuSlots(1)` streak must remain throttled across CPU churn.
-        let streak_start = Instant::now();
-        backoff_refusal_with(RefusalKind::GpuSlots(1), Duration::from_millis(80));
-        let streak_waited = streak_start.elapsed();
-        assert!(
-            streak_waited >= Duration::from_millis(45),
-            "unrelated CPU slot churn must not reset GpuSlots(1) refusal streak (waited {streak_waited:?})"
+        // The GPU waiter is still parked: its epoch did not move and its waiter
+        // count says it is in the wait, not out of it. Its own timeout ends it.
+        assert_eq!(
+            RefusalKind::GpuSlots(1).waiters().load(Ordering::SeqCst),
+            gpu1_waiters + 1,
+            "CPU 1-slot churn must leave the parked GpuSlots(1) waiter waiting"
         );
+        let _ = gpu1_waiter.join();
+
+        // Still throttled means it parks again: the hook that runs on the way into
+        // the wait says so, without a clock.
+        let parked = Cell::new(false);
+        backoff_refusal_with_hook(RefusalKind::GpuSlots(1), Duration::from_millis(80), || parked.set(true));
+        assert!(parked.get(), "unrelated CPU slot churn must not reset the GpuSlots(1) refusal streak");
 
         // Relevant slot free: releasing 1 GPU slot keeps `used` unchanged yet wakes
         // `GpuSlots(1)` promptly and lets the mixed map succeed.
@@ -2401,3 +2405,4 @@ mod tests {
         assert_eq!(BREACHES.load(Relaxed), breaches_before, "test must not trigger any allocator breaches");
     }
 }
+
