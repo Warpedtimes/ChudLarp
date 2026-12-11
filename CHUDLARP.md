@@ -2,7 +2,7 @@
 
 ChudLarp is a performance-tuned fork of [larpcity/larp](https://github.com/larpcity/larp). It is the build one player has been tuning nightly, with every change benchmarked, plus everything learned along the way: what helped, what did nothing, what broke, and which changes clash.
 
-**Current version: v1.0.0.** It is based on larpcity `main` at `712074e` (2026-12-11). Branch: `chudlarp`. Tags: `vX.Y.Z`. History: [CHANGELOG-CHUDLARP.md](CHANGELOG-CHUDLARP.md).
+**Current version: v1.1.0.** It is based on larpcity `main` at `712074e` (2026-12-11). Branch: `chudlarp`. Tags: `vX.Y.Z`. History: [CHANGELOG-CHUDLARP.md](CHANGELOG-CHUDLARP.md).
 
 You can use it in two ways:
 
@@ -69,12 +69,14 @@ The earlier internal builds (NEXT … NEXT18) are listed in the changelog as 0.x
 | 0.16, **RT default** | 34.2 / 35.4 | 14.1 | – | 41.7 / 29.3 |
 | 0.17 (+ #5449 + #5693), RT default | 35.0 / 36.5 | 12.8 | 31.6 | 42.0 / 29.7 |
 | **1.0.0** (0.17 + fresh PGO), RT default | **35.5 / 36.1** | 12.7 | 31.6 | **42.3 / 30.7** |
+| 1.1.0 (+ SUBMIT_AHEAD #5706) | 35.1–35.5 / 35.8–36.0 | 11.6–13.3 | 31.4 | 42.1 / 30.3 |
+| VODKA v0.5.2 (same scene, its defaults) | 31.3 / 33.1 | – | 65.7 | – |
 
 From 0.5 to 1.0.0 the city went from 31.3 to 35.5 base fps (+13%). GPU time per frame dropped from 16.8 ms to 12.7 ms, and CPU prep from 4.9 ms to 1.5 ms. This was with ray tracing *back on*: on this build, RT at default costs nothing measurable.
 
 ---
 
-## 4. What's in v1.0.0
+## 4. What's in v1.0.0 (v1.1.0 adds: see the changelog)
 
 **Upstream base.** larpcity `main` `712074e`, merged as is, except:
 
@@ -217,18 +219,18 @@ controls.ini has no hot reload: restart the game after editing it.
 
 ```sh
 # portable build (works on any x86-64-v3 CPU, i.e. Haswell/Zen1 or newer)
-RUSTFLAGS="-C target-cpu=x86-64-v3" LARP_BUILD="ChudLarp v1.0.0" cargo build --profile fast -p larp
+RUSTFLAGS="-C target-cpu=x86-64-v3" LARP_BUILD="ChudLarp v1.1.0" cargo build --profile fast -p larp
 # tuned for the build machine only (do NOT share this exe)
-RUSTFLAGS="-C target-cpu=native" LARP_BUILD="ChudLarp v1.0.0" cargo build --profile fast -p larp
+RUSTFLAGS="-C target-cpu=native" LARP_BUILD="ChudLarp v1.1.0" cargo build --profile fast -p larp
 ```
 
 The `fast` profile is fat LTO; expect 3–6 minutes. While someone is playing on the same PC, use `-j 2`.
 
 **Install:**
 
-1. Copy a larpcity release's `bin` folder to `bin-chudlarp-1.0.0`.
+1. Copy a larpcity release's `bin` folder to `bin-chudlarp-1.1.0`.
 2. Replace `larp.exe` with `target\fast\larp.exe`.
-3. Copy `target\shader-replace` over `bin-chudlarp-1.0.0\shader-replace`.
+3. Copy `target\shader-replace` over `bin-chudlarp-1.1.0\shader-replace`.
 4. Give each build its own `LARP_CACHE_DIR`. The first start translates and compiles about 60–100k pipelines, which takes 10–30 minutes. After that, starts are quick.
 
 **PGO** (optional, +1–2% and better lows): [`chudlarp/bench/pgo-build.sh`](chudlarp/bench/pgo-build.sh).

@@ -2,6 +2,14 @@
 
 Versions are `MAJOR.MINOR.PATCH` (see CHUDLARP.md §1). Benchmarks use base fps with FG 2x and 3 minutes in the world, on a 9800X3D + RTX 4060 8 GB at 1080p with DLSS 0.58 preset M.
 
+## v1.1.0 — 2026-12-11
+- Added #5706: the title's submissions go to a worker thread (`LARP_SUBMIT_AHEAD=1`, on in the launcher template). City 35.1–35.5 fps with steadier 1% lows (29.5 vs 25.7 in paired runs). Prologue unchanged at 42.1.
+- Added #5124: retries instead of crashing when video memory runs out.
+- Added opt-in #5103 (rect geometry-shader cache) and #5531 (`LARP_LDS_MEET_ALL=1`, fixes the NVIDIA RT dark-area glow; slower, so only use it if you see glowing patches).
+- Ported VODKA's exact shader passes (INT_RANGE, GUARDS, IDIOMS; `LARP_SHADER_OPT_*`) and prelude coalescing (`LARP_COALESCE_PRELUDES`). All are off by default: INT_RANGE kept the title at its start screen in our runs.
+- Same shader cache as v1.0.0, so no rebuild.
+- VODKA v0.5.2 built from source and benched on the same scene: 31.3 fps, 1% low 4.7 (ChudLarp 35.1–35.5, lows 26–29).
+
 ## v1.0.0 — 2026-12-11 (first public release; internal NEXT18)
 - Same code as 0.17.0, rebuilt with a fresh PGO profile (city + prologue). Stale-profile warnings went from 157 to 0.
 - City 35.5 / 36.1 fps, GPU 12.7 ms, p99 31.6 ms. Prologue 42.3, lows 30.7.
