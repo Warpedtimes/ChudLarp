@@ -515,6 +515,9 @@ pub(crate) struct State {
     /// Per-(list_id, texture_writes) read-only `SHADER_READ` texture deduplication
     /// and batching cache (`HostList::uses_shader_read_batch`).
     tex_reads: TexReadCache,
+    /// True only right after [`State::clear_for_recycle`], so [`State::reset`]
+    /// on an untouched spare state can skip a redundant [`State::clear`].
+    recycled_clean: bool,
 }
 
 #[derive(Default)]
@@ -905,6 +908,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.mark_used();
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -1104,11 +1108,6 @@ struct Built {
     /// the byte offset there.
     chunk: usize,
     offset: u64,
-    /// Whether any word written to scratch for this list had a non-zero
-    /// raw-view alignment shift packed into bits 29..30. Stages that read
-    /// unpacked words (`!plan.packed_shifts`) fall back to `Source::Own` when
-    /// this is set.
-    has_shift: bool,
     /// A transient table's, for a build from the list of the fill before
     /// at this root slot ([`State::stand`]): whether a list stood here when
     /// the fill now bound was bound ([`State::set_table`]), the layout the
@@ -1194,7 +1193,6 @@ impl Built {
         self.made = false;
         self.prior = false;
         self.owed = 0;
-        self.has_shift = false;
         reuse_built_vec(&mut self.entries);
         reuse_built_vec(&mut self.owing);
         reuse_built_vec(&mut self.at);
@@ -1316,6 +1314,62 @@ enum Source {
     Table(At),
     /// From this word of `Scratch::words` on.
     Own(usize),
+}
+
+/// Packed 2-bit raw-view shift (`shift >> 2` for shifts `4, 8, 12`) in bits
+/// `28..29` of a non-`BYTES_IN_HEAP` `t252` (`SLOT_TABLES`) word. Bit 31
+/// (`BYTES_IN_HEAP` / `CONSTANTS_IN_HEAP`) is unchanged; bit 30 is always 0.
+const PACKED_SHIFT_MASK: u32 = 0x3000_0000;
+/// Host descriptor slot mask for a non-`BYTES_IN_HEAP` `t252` word (bits `0..27`).
+const PACKED_SLOT_MASK: u32 = 0x0FFF_FFFF;
+
+#[inline]
+fn pack_shift_into_word(word: u32, shift: u32) -> u32 {
+    if word & larp_shader::emit::BYTES_IN_HEAP != 0 {
+        return word;
+    }
+    let slot = word & PACKED_SLOT_MASK;
+    if shift != 0 && shift <= 12 && (shift & 3) == 0 {
+        slot | ((shift >> 2) << 28)
+    } else {
+        slot
+    }
+}
+
+#[inline]
+fn pack_table_word(word: u32, host: &crate::descriptor::host::HostHeap) -> u32 {
+    if word & larp_shader::emit::BYTES_IN_HEAP != 0 {
+        return word;
+    }
+    let slot = word & PACKED_SLOT_MASK;
+    pack_shift_into_word(slot, host.shift_of(slot))
+}
+
+#[inline]
+fn table_word_slot(word: u32) -> u32 {
+    debug_assert_eq!(word & larp_shader::emit::BYTES_IN_HEAP, 0);
+    word & PACKED_SLOT_MASK
+}
+
+#[inline]
+fn has_packed_shift(words: &[u32]) -> bool {
+    words.iter().any(|&w| (w & larp_shader::emit::BYTES_IN_HEAP) == 0 && (w & PACKED_SHIFT_MASK) != 0)
+}
+
+#[inline]
+fn strip_table_word_shift(word: u32) -> u32 {
+    if word & larp_shader::emit::BYTES_IN_HEAP == 0 {
+        word & PACKED_SLOT_MASK
+    } else {
+        word
+    }
+}
+
+#[inline]
+fn strip_table_words_shifts(words: &mut [u32]) {
+    for w in words {
+        *w = strip_table_word_shift(*w);
+    }
 }
 
 /// The staged slots (`crate::descriptor::stage::numbered`) a draw state's
@@ -2218,7 +2272,10 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
         return crate::shadow::zeros();
     }
     let shadow = memo.find(address, 1, Asker::RootCbv)?;
-    let len = shadow.left(address).min(1 << 16);
+    let left = shadow.left(address);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::ROOT_WINDOW_REACH.note(shadow.window(), size, left);
+    let len = left.min(1 << 16);
     let gpu = shadow.gpu(address);
     // Who asks: with the engine's size, it is what the reader may read.
     let ask = if size != 0 { Ask::sized(Who::RootCbv, size) } else { Ask::sizeless(Who::RootCbv) };
@@ -2717,6 +2774,7 @@ mod constant_span_tests {
         assert_eq!(constant_span(Some(&a), &a), 0..0);
         assert_eq!(constant_span(Some(&a), &b), 1..4);
     }
+
     #[test]
     fn changing_constants_reconstruct_every_word() {
         let mut seed = 23u64;
@@ -2804,8 +2862,24 @@ impl State {
     }
 
     pub(crate) fn reset(&mut self, pipeline: This) {
-        self.clear();
+        if !std::mem::take(&mut self.recycled_clean) {
+            self.clear();
+        }
         self.pipeline = pipeline as usize;
+    }
+
+    /// Marks this draw state dirty so the next [`Self::reset`] runs a full
+    /// [`Self::clear`] instead of skipping it.
+    #[inline]
+    pub(crate) fn mark_used(&mut self) {
+        self.recycled_clean = false;
+    }
+
+    /// Clears this state for `SPARE_STATES` reuse and marks it clean so an
+    /// untouched [`Self::reset`] avoids a duplicate [`Self::clear`].
+    pub(crate) fn clear_for_recycle(&mut self) {
+        self.clear();
+        self.recycled_clean = true;
     }
 
     /// What dropping it and taking `State::default()` did, keeping the
@@ -2877,6 +2951,7 @@ impl State {
             input_index,
             input_copies,
             tex_reads,
+            recycled_clean,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2952,6 +3027,7 @@ impl State {
         *input_index = None;
         input_copies.reuse();
         tex_reads.clear();
+        *recycled_clean = false;
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -3426,6 +3502,7 @@ impl State {
     /// them stay: the parts before the cut have not run yet, and they are
     /// given back when the title's list has run or is reset.
     pub(crate) fn replay(&mut self, list: &HostList) {
+        self.mark_used();
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
         for block in &mut self.upload_blocks {
@@ -4381,8 +4458,13 @@ impl State {
                 null(buffer_null::NO_COPY);
                 return None;
             };
-            refresh_root_srv(list, &s, address, size, s.left(address));
-            (s.gpu(address), s.offset(address))
+            let left = s.left(address);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::ROOT_WINDOW_REACH.note(s.window(), size, left);
+            refresh_root_srv(list, &s, address, size, left);
+            // SAFETY: a live buffer.
+            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+            (s.gpu(address), s.gpu(address) - base)
         };
         match (biased, offset & 15) {
             (true, bias) => Some(gpu - bias),
@@ -6050,7 +6132,8 @@ impl State {
                 })
                 .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
                 .collect();
-            if twins.is_empty() && viewed.is_empty() && reach as usize <= len && (plan.packed_shifts || !built.has_shift) {
+            let strip_shifts = t.replaced && has_packed_shift(&built.words);
+            if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
                 if reach > built.count {
@@ -6094,6 +6177,9 @@ impl State {
                         *w = word;
                     }
                 }
+                if t.replaced {
+                    strip_table_words_shifts(&mut words[start..]);
+                }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
             }
             // Diagnostics: the constant views in the heap view this stage
@@ -6123,7 +6209,7 @@ impl State {
         }
         // The stage's own lists, together.
         if !words.is_empty() {
-            let (chunk, offset, _) = self.put(list, heap_key, host, words, plan.packed_shifts)?;
+            let (chunk, offset) = self.put(list, heap_key, host, words)?;
             for p in starts.iter_mut() {
                 if let Source::Own(start) = p.source {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
@@ -6146,14 +6232,14 @@ impl State {
             let mut at = 0;
             for p in starts.iter_mut().filter(|p| p.chunk != target) {
                 {
-                    let (from, pack): (&[u32], bool) = match p.source {
-                        Source::Table(table) => (&self.built_ref(compute, table).words, true),
-                        Source::Own(start) => (&words[start..start + p.len], plan.packed_shifts),
+                    let from: &[u32] = match p.source {
+                        Source::Table(table) => &self.built_ref(compute, table).words,
+                        Source::Own(start) => &words[start..start + p.len],
                     };
                     // SAFETY: room for `away` words at `to`, of the list's
                     // scratch memory, which nothing else writes; `at` and
                     // the list's length are within it.
-                    unsafe { write_table_words(to.add(at), from, host.shifts_held(), pack) };
+                    unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.add(at), p.len) };
                 }
                 (p.chunk, p.offset) = (chunk, offset + at as u64 * 4);
                 if let Source::Table(table) = p.source {
@@ -6174,7 +6260,7 @@ impl State {
                     Source::Table(table) => &self.built_ref(compute, table).words,
                     Source::Own(start) => &words[start..start + p.len],
                 };
-                crate::shows::listed(list_words, |slot| host.cpu(slot).ptr, || program_of(self.pipeline, t));
+                crate::shows::listed(list_words, |word| host.cpu(table_word_slot(word)).ptr, || program_of(self.pipeline, t));
             }
         }
         let view = if target != 0
@@ -6361,7 +6447,9 @@ impl State {
                     // A single slot of the list's own with a view of the
                     // record: taken again for the same record, as at a walk
                     // again. (A constant view's bytes are taken anew.)
-                    Some(old) if Own::of(old) != Own::Place => Some((Own::of(old), built.words[k as usize])),
+                    Some(old) if Own::of(old) != Own::Place => {
+                        Some((Own::of(old), table_word_slot(built.words[k as usize])))
+                    }
                     _ => None,
                 };
                 if from_before {
@@ -6384,7 +6472,7 @@ impl State {
             }
             built.owe();
             if changed {
-                (built.chunk, built.offset, built.has_shift) = self.put(list, heap_key, host, &built.words, true)?;
+                (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
@@ -6417,7 +6505,8 @@ impl State {
                 let word = &mut built.words[k as usize];
                 let kept = match Own::of(*e) {
                     Own::None => None,
-                    own => Some((own, *word)),
+                    Own::Place => Some((Own::Place, *word)),
+                    own => Some((own, table_word_slot(*word))),
                 };
                 let entry =
                     self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(*e), reads.has(k), kept);
@@ -6430,12 +6519,12 @@ impl State {
                 *e = walked(*e, &entry);
             }
             built.owe();
-            if changed || built.has_shift || words_have_shift(host.shifts_held(), &built.words) {
-                let Some(place) = self.put(list, heap_key, host, &built.words, true) else {
+            if changed {
+                let Some(place) = self.put(list, heap_key, host, &built.words) else {
                     built.made = false;
                     return None;
                 };
-                (built.chunk, built.offset, built.has_shift) = place;
+                (built.chunk, built.offset) = place;
             }
             built.counts = now;
             return Some(());
@@ -6543,7 +6632,7 @@ impl State {
         // in the thread's new set, and the list's word shows the same view
         // until the list ends (`stage::moved`), as a standing list's does.
         let record = crate::descriptor::staged_record(handle);
-        if !was_bytes && Own::of(old) == Own::None && crate::descriptor::stage::of_ended_set(word) {
+        if !was_bytes && Own::of(old) == Own::None && crate::descriptor::stage::of_ended_set(table_word_slot(word)) {
             tablefill::add(N::CarrySetEnded, 1);
             return;
         }
@@ -6584,10 +6673,16 @@ impl State {
         if title.is_none() {
             return Some(Lasts::List);
         }
-        if let Some(r) = crate::descriptor::staged_record(handle)
+        let slot = if word & larp_shader::emit::BYTES_IN_HEAP == 0 {
+            Some(table_word_slot(word))
+        } else {
+            None
+        };
+        if let Some(slot) = slot
+            && let Some(r) = crate::descriptor::staged_record(handle)
             && let Some(q) = stage::quick(&r)
-            && q.index == word
-            && let Some(n) = stage::numbered(word)
+            && q.index == slot
+            && let Some(n) = stage::numbered(slot)
         {
             if self.seen.named.test(n)
                 && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
@@ -6598,7 +6693,7 @@ impl State {
                 return Some(lasts);
             }
             if let Some(taken) = stage::find(&r, &self.live)
-                && taken.index() == word
+                && taken.index() == slot
             {
                 return match readable(list, kind, taken.view(), Some(&taken), Some(&mut self.tex_reads), true) {
                     Some(steady) if self.seen.named.test(n) => {
@@ -6660,7 +6755,7 @@ impl State {
         let alloc_bytes = if bytes > 0 && bytes <= TABLE_SLAB_BYTES { TABLE_SLAB_BYTES } else { bytes };
         // (The chunk's buffer is lent for this call, not counted: the list
         // holds the chunk until its reset, `HostList::scratch_view`.)
-        let Some((buffer, offset, _, to)) = list.scratch_view(alloc_bytes as u64) else {
+        let Some((buffer, offset, to)) = list.scratch_words(alloc_bytes / 4) else {
             once!("draw: dropped, no scratch memory for a stage's table lists");
             return None;
         };
@@ -6682,31 +6777,29 @@ impl State {
                 heap_key,
                 chunk,
                 base_offset: offset,
-                base_ptr: std::ptr::NonNull::new(to),
+                base_ptr: std::ptr::NonNull::new(to.cast()),
                 used: bytes,
                 cap: alloc_bytes,
                 view,
             };
         }
-        Some((chunk, offset, to.cast()))
+        Some((chunk, offset, to))
     }
 
     /// `words` written into `list`'s scratch memory ([`State::place`]):
-    /// their chunk, byte offset, and whether any packed word carried a
-    /// non-zero raw-view alignment shift.
+    /// their chunk and byte offset.
     fn put(
         &mut self,
         list: &HostList,
         heap_key: usize,
         host: &crate::descriptor::host::HostHeap,
         words: &[u32],
-        pack_shifts: bool,
-    ) -> Option<(usize, u64, bool)> {
+    ) -> Option<(usize, u64)> {
         let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.
-        let has_shift = unsafe { write_table_words(to, words, host.shifts_held(), pack_shifts) };
-        Some((chunk, offset, has_shift))
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
+        Some((chunk, offset))
     }
 
     /// The word a table's list holds for the record at `handle`, an entry
@@ -6794,7 +6887,7 @@ impl State {
                 count(staged_kind);
                 as_constants();
                 let lasts = ready.unwrap_or(Lasts::Counts);
-                return Some(Entry { word: q.index, owed: ready.is_none(), lasts, own: Own::None });
+                return Some(Entry { word: pack_table_word(q.index, host), owed: ready.is_none(), lasts, own: Own::None });
             }
         }
         // What follows a view's slot: its memory made readable if the stage
@@ -6857,7 +6950,7 @@ impl State {
                     count(staged_kind);
                     as_constants();
                     let lasts = ready.unwrap_or(Lasts::Counts);
-                    return Some(Entry { word: index, owed: ready.is_none(), lasts, own: Own::None });
+                    return Some(Entry { word: pack_table_word(index, host), owed: ready.is_none(), lasts, own: Own::None });
                 }
                 Got::Direct(view) | Got::Other(view) => Some(view),
                 Got::Refused(view) => {
@@ -6877,7 +6970,7 @@ impl State {
                     };
                     count(single_kind);
                     as_constants();
-                    return Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::Refused });
+                    return Some(Entry { word: pack_table_word(index, host), owed: steady.is_none(), lasts: lasts_of(steady), own: Own::Refused });
                 }
                 Got::Gone => None,
             },
@@ -6959,7 +7052,7 @@ impl State {
                 };
                 count(single_kind);
                 as_constants();
-                Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::View })
+                Some(Entry { word: pack_table_word(index, host), owed: steady.is_none(), lasts: lasts_of(steady), own: Own::View })
             }
             None => {
                 once!("table entry: one its layout names holds no view, it is given the null slot");
@@ -6993,7 +7086,7 @@ impl State {
         }
         readable(list, kind, &view, None, Some(&mut self.tex_reads), true);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
-        Some(index)
+        Some(pack_table_word(index, host))
     }
 
     /// A list's entry for `view`, at a place the shader moves halves
@@ -7016,7 +7109,7 @@ impl State {
         }
         readable(list, kind, view, None, Some(&mut self.tex_reads), true);
         crate::halves::add(crate::halves::N::Twins, 1);
-        Some(index)
+        Some(pack_table_word(index, host))
     }
 
     /// Diagnostics builds, at an entry of
@@ -7867,7 +7960,7 @@ fn split_report(frames: f64) {
         "  indirect dispatches of programs that take their first group's number, per frame: {:.1} executed as the \
          title made them ({cpu:.1} bounded by the CPU's caps, {writer:.1} by their writer's groups, {screen:.1} by \
          the screen's tiles, {unread:.1} with no bound read and nothing read that passes the limit); {split:.1} \
-         executed in two parts through our clamp pass ({} programs), by program, most first: {}",
+         executed in parts through our clamp pass ({} programs), by program, most first: {}",
         cpu + writer + screen + unread,
         by.len(),
         most.join(", "),
@@ -8391,16 +8484,46 @@ fn describe(view: Option<&View>) -> String {
             u64::from(d[10]) | u64::from(d[11]) << 32
         ),
         // The first four values, as a colour rectangle's constants are.
-        Some(View::Constant(address, size))
-            if *size >= 16 && crate::texture::committed(*address as *const u8, 16) =>
-        {
-            // Read through the kernel, not in place.
-            let mut bytes = [0u8; 16];
-            crate::host::read_into(*address as *const u8, &mut bytes);
-            let v: [f32; 4] = std::array::from_fn(|i| f32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap_or_default()));
-            format!("Constant({address:#x}, {size}) {v:?}")
+        Some(View::Constant(address, size)) if *size >= 16 => {
+            describe_constant(*address, *size)
         }
         Some(v) => format!("{v:?}").chars().take(60).collect(),
+    }
+}
+
+#[cfg(any(feature = "diagnostics", test))]
+fn describe_constant(address: u64, size: u32) -> String {
+    let label = format!("Constant({address:#x}, {size})");
+    match crate::host::constant_preview(address as usize) {
+        Some(values) => format!("{label} {values:?}"),
+        None => label,
+    }
+}
+
+#[cfg(test)]
+mod constant_note_tests {
+    use super::*;
+
+    #[test]
+    fn a_command_note_only_previews_constants_wholly_outside_taken_buffers() {
+        let values = [1.0_f32, 2.0, 3.0, 4.0, 5.0];
+        let address = values.as_ptr() as u64;
+        let note = || describe_constant(address, 16);
+        let label = format!("Constant({address:#x}, 16)");
+        let preview = format!("{label} [1.0, 2.0, 3.0, 4.0]");
+        // The adjacent four bytes belong to the GPU. The preview ends before them.
+        assert!(crate::regions::take(address as usize + 16, 4));
+        let adjacent = note();
+        assert!(crate::regions::untake(address as usize + 16));
+        assert_eq!(adjacent, preview);
+
+        // Only the last float overlaps. Its CPU bytes are still readable.
+        assert!(crate::regions::take(address as usize + 12, 4));
+        let overlapping = note();
+        assert!(crate::regions::untake(address as usize + 12));
+        assert_eq!(overlapping, label);
+        assert_eq!(note(), preview);
+        assert_eq!(describe_constant(0, 16), "Constant(0x0, 16)");
     }
 }
 
@@ -8683,62 +8806,6 @@ mod fixed_state_tests {
     }
 }
 
-/// Writes descriptor-table `words` into upload scratch memory at `to`.
-/// When `pack_shifts` is true and `shifts` is present, packs bits 2..3 of
-/// each slot's raw-view alignment shift (0, 4, 8 or 12 bytes) into bits
-/// 29..30 of non-`BYTES_IN_HEAP` words (`SLOT_TABLES` layout). Returns
-/// whether any written word received a non-zero packed shift.
-///
-/// # Safety
-/// `to` must point to writable memory for at least `words.len()` `u32`s,
-/// non-overlapping with `words`.
-unsafe fn write_table_words(
-    to: *mut u32,
-    words: &[u32],
-    shifts: Option<&[std::sync::atomic::AtomicU8]>,
-    pack_shifts: bool,
-) -> bool {
-    if !pack_shifts {
-        // SAFETY: caller guarantees valid non-overlapping room for `words.len()`.
-        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
-        return false;
-    }
-    let Some(shifts) = shifts else {
-        // SAFETY: caller guarantees valid non-overlapping room for `words.len()`.
-        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
-        return false;
-    };
-    let mut any_shift = false;
-    for (i, &w) in words.iter().enumerate() {
-        let packed = if w & larp_shader::emit::BYTES_IN_HEAP != 0 {
-            w
-        } else {
-            let shift = shifts
-                .get(w as usize)
-                .map_or(0u32, |s| u32::from(s.load(Ordering::Relaxed)) & 0xC);
-            any_shift |= shift != 0;
-            w | (shift << 27)
-        };
-        // SAFETY: `i < words.len()`, within caller-guaranteed room at `to`.
-        unsafe { to.add(i).write(packed) };
-    }
-    any_shift
-}
-
-/// Whether any non-`BYTES_IN_HEAP` slot in `words` currently has a non-zero
-/// raw-view alignment shift in `shifts`.
-fn words_have_shift(shifts: Option<&[std::sync::atomic::AtomicU8]>, words: &[u32]) -> bool {
-    let Some(shifts) = shifts else {
-        return false;
-    };
-    words.iter().any(|&w| {
-        w & larp_shader::emit::BYTES_IN_HEAP == 0
-            && shifts
-                .get(w as usize)
-                .is_some_and(|s| s.load(Ordering::Relaxed) & 0xC != 0)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8840,53 +8907,6 @@ mod tests {
         );
         // A well-formed draw keeps passing: no behavior change in range.
         assert!(vertices_fit(100, 300, 16, 6400));
-    }
-
-    #[test]
-    fn write_table_words_packs_shifts_and_preserves_in_heap_and_structure_flags() {
-        use std::sync::atomic::AtomicU8;
-        let shifts: Vec<AtomicU8> = vec![
-            AtomicU8::new(0),
-            AtomicU8::new(4),
-            AtomicU8::new(8),
-            AtomicU8::new(12),
-            AtomicU8::new(larp_shader::emit::SHIFT_STRUCTURE as u8),
-        ];
-        let in_heap = larp_shader::emit::BYTES_IN_HEAP | 0x1234;
-        let words = [0, 1, 2, 3, 4, in_heap, 99];
-        let mut out = [0u32; 7];
-
-        // Packed mode: slots 1..=3 get shifts 4/8/12 in bits 29..30; structure
-        // flag (0x80) masks to 0; BYTES_IN_HEAP and out-of-range slots are untouched.
-        let has_shift = unsafe { write_table_words(out.as_mut_ptr(), &words, Some(&shifts), true) };
-        assert!(has_shift);
-        assert!(words_have_shift(Some(&shifts), &words));
-        assert_eq!(out[0], 0);
-        assert_eq!(out[1], 1 | (4 << 27));
-        assert_eq!(out[2], 2 | (8 << 27));
-        assert_eq!(out[3], 3 | (12 << 27));
-        assert_eq!(out[4], 4);
-        assert_eq!(out[5], in_heap);
-        assert_eq!(out[6], 99);
-        for (slot, expected_shift) in [(0u32, 0u32), (1, 4), (2, 8), (3, 12), (4, 0)] {
-            let w = out[slot as usize];
-            assert_eq!(w & larp_shader::emit::TABLE_SLOT_MASK, slot);
-            assert_eq!((w >> 27) & 12, expected_shift);
-        }
-
-        // Unpacked mode (HLSL replacements): words copied verbatim.
-        let mut raw = [0u32; 7];
-        let has_raw_shift = unsafe { write_table_words(raw.as_mut_ptr(), &words, Some(&shifts), false) };
-        assert!(!has_raw_shift);
-        assert_eq!(raw, words);
-
-        // Zero-shift table reports has_shift == false.
-        let plain_words = [0, 4, in_heap];
-        let mut plain_out = [0u32; 3];
-        let plain_shift = unsafe { write_table_words(plain_out.as_mut_ptr(), &plain_words, Some(&shifts), true) };
-        assert!(!plain_shift);
-        assert!(!words_have_shift(Some(&shifts), &plain_words));
-        assert_eq!(plain_out, plain_words);
     }
 
     #[test]
@@ -9305,6 +9325,93 @@ mod tests {
             base_dt.as_secs_f64() * 1e9 / (ROUNDS * READS) as f64,
             opt_dt.as_secs_f64() * 1e6 / ROUNDS as f64,
             opt_dt.as_secs_f64() * 1e9 / (ROUNDS * READS) as f64,
+        );
+    }
+
+    #[test]
+    fn recycled_clean_skips_redundant_clear_only_when_untouched() {
+        use super::State;
+
+        let mut state = Box::<State>::default();
+        state.set_pipeline(0x1234 as crate::object::This);
+        state.upload_block(0x1000, 64);
+        state.clear_for_recycle();
+        assert!(state.recycled_clean);
+        assert!(state.upload_blocks.is_empty());
+
+        // Inject a test-only probe into `upload_blocks` without calling `mark_used`
+        // to prove an untouched `reset()` genuinely skips the duplicate `clear()`.
+        state.upload_block(0x2000, 128);
+        state.reset(0x5678 as crate::object::This);
+        assert!(!state.recycled_clean);
+        assert_eq!(state.pipeline, 0x5678);
+        assert_eq!(state.upload_blocks.len(), 1);
+
+        // `mark_used()` must force a full `clear()` on the following `reset()`.
+        state.clear_for_recycle();
+        state.upload_block(0x3000, 64);
+        state.mark_used();
+        assert!(!state.recycled_clean);
+        state.reset(std::ptr::null());
+        assert!(!state.recycled_clean);
+        assert!(state.upload_blocks.is_empty());
+
+        // `tables_done()` must also clear `recycled_clean` so `tables_gone` is reset.
+        state.clear_for_recycle();
+        state.tables_done();
+        assert!(!state.recycled_clean);
+        assert!(state.tables_gone);
+        state.reset(std::ptr::null());
+        assert!(!state.tables_gone);
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: compares State::clear + reset vs clear_for_recycle + reset in release"]
+    fn bench_recycled_clean_reset() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        use super::{Built, State};
+
+        const ITERS: usize = 50_000;
+        let pipe = 0x1234_usize as crate::object::This;
+
+        let make_warm_state = || {
+            let mut s = Box::<State>::default();
+            for slot in 0..8u32 {
+                s.set_table(true, slot, 0x1000 + u64::from(slot) * 0x100);
+                s.set_constants(true, slot, &[slot, slot + 1, slot + 2, slot + 3], 0);
+            }
+            for _ in 0..4 {
+                s.built_pool.push(Box::new(Built::default()));
+            }
+            s.clear();
+            s
+        };
+
+        let mut s_base = make_warm_state();
+        let t0 = Instant::now();
+        for _ in 0..ITERS {
+            s_base.clear();
+            s_base.reset(pipe);
+        }
+        let base_dt = t0.elapsed();
+        black_box(&s_base);
+
+        let mut s_opt = make_warm_state();
+        let t1 = Instant::now();
+        for _ in 0..ITERS {
+            s_opt.clear_for_recycle();
+            s_opt.reset(pipe);
+        }
+        let opt_dt = t1.elapsed();
+        black_box(&s_opt);
+
+        eprintln!(
+            "recycled_clean benchmark ({ITERS} cycles): baseline (2x clear)={:.2} us ({:.1} ns/cycle) | recycled_clean (1x clear)={:.2} us ({:.1} ns/cycle)",
+            base_dt.as_secs_f64() * 1e6,
+            base_dt.as_secs_f64() * 1e9 / ITERS as f64,
+            opt_dt.as_secs_f64() * 1e6,
+            opt_dt.as_secs_f64() * 1e9 / ITERS as f64,
         );
     }
 }
@@ -9794,5 +9901,67 @@ mod picks_tests {
         println!(
             "bench_published_spans_vs_rebuild (80k slots, 6.4k copies, {PASSES} passes): naive_spans={naive_spans_us:.2} us/pass, cached_spans={cached_spans_us:.2} us/pass, take_put_1k={take_put_us:.2} us/pass, update_noop_1k={update_noop_us:.2} us/pass"
         );
+    }
+}
+
+#[cfg(test)]
+mod table_word_tests {
+    use super::{
+        PACKED_SHIFT_MASK, PACKED_SLOT_MASK, has_packed_shift, pack_shift_into_word, strip_table_word_shift,
+        strip_table_words_shifts, table_word_slot,
+    };
+
+    #[test]
+    fn pack_table_word_packs_raw_shifts_and_preserves_heap_words() {
+        let slot = 0x000A_BCDE;
+
+        // Raw buffer view shifts {0, 4, 8, 12} pack into bits 28..29.
+        assert_eq!(pack_shift_into_word(slot, 0), slot);
+        assert_eq!(pack_shift_into_word(slot, 4), slot | (1 << 28));
+        assert_eq!(pack_shift_into_word(slot, 8), slot | (2 << 28));
+        assert_eq!(pack_shift_into_word(slot, 12), slot | (3 << 28));
+
+        for shift in [0u32, 4, 8, 12] {
+            let packed = pack_shift_into_word(slot, shift);
+            assert_eq!(packed & larp_shader::emit::BYTES_IN_HEAP, 0);
+            assert_eq!(packed & (1 << 30), 0);
+            assert_eq!(table_word_slot(packed), slot);
+            assert_eq!(((packed & PACKED_SHIFT_MASK) >> 28) << 2, shift);
+            // Idempotent when re-packed with the same shift.
+            assert_eq!(pack_shift_into_word(packed, shift), packed);
+        }
+
+        // Never pack RTAS SHIFT_STRUCTURE (0x80), shifts > 12, or unaligned shifts.
+        for shift in [1u32, 2, 3, 5, 6, 7, 9, 10, 11, 13, 16, 20, larp_shader::emit::SHIFT_STRUCTURE, 255, 260] {
+            let packed = pack_shift_into_word(slot, shift);
+            assert_eq!(packed, slot, "unexpected shift bits packed for shift {shift}");
+            assert_eq!(packed & PACKED_SHIFT_MASK, 0);
+            assert_eq!(table_word_slot(packed), slot);
+        }
+
+        // BYTES_IN_HEAP / CONSTANTS_IN_HEAP words must NEVER be altered, even when bits 28..29 are set in units.
+        let heap_word = larp_shader::emit::BYTES_IN_HEAP | 0x3234_5678;
+        assert_eq!(pack_shift_into_word(heap_word, 0), heap_word);
+        assert_eq!(pack_shift_into_word(heap_word, 4), heap_word);
+        assert_eq!(pack_shift_into_word(heap_word, 8), heap_word);
+        assert_eq!(pack_shift_into_word(heap_word, 12), heap_word);
+        assert_eq!(strip_table_word_shift(heap_word), heap_word);
+
+        // Replacement-shader stripping clears bits 28..29 on slots only, leaving BYTES_IN_HEAP intact.
+        let mut table = vec![
+            pack_shift_into_word(123, 0),
+            pack_shift_into_word(456, 4),
+            pack_shift_into_word(789, 8),
+            pack_shift_into_word(999_999, 12),
+            heap_word,
+        ];
+        assert!(has_packed_shift(&table));
+        strip_table_words_shifts(&mut table);
+        assert!(!has_packed_shift(&table));
+        assert_eq!(table, vec![123, 456, 789, 999_999, heap_word]);
+        assert_eq!(table[3] & PACKED_SLOT_MASK, 999_999);
+
+        // A table containing only shift-0 slots and BYTES_IN_HEAP words reports no packed shifts.
+        assert!(!has_packed_shift(&[0, 123, 999_999, heap_word]));
     }
 }
