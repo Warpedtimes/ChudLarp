@@ -631,6 +631,12 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
 ///   props (43e24028), terrain (43fc2af1), foliage (64ea0f34, 6539386a),
 ///   hair (2d0cace6), the depth-of-field composite (456f02b5) and ped meshes
 ///   (f841ad74, 5bd95fde).
+/// - `LARP_REPLACE_DEFERRED_LIGHTING=1`: larpcity PR #2890 (open, not in
+///   main or VODKA), the clustered deferred main lighting of every lit
+///   pixel (1cd9bc63, and 78a7a69c with sheen and fuzz) rewritten in three
+///   phases, with its own `fast_acos` clamps, wave-widened light loops and
+///   reordered sums: about 0.06 ms a frame for the one pass that sets most
+///   of the picture's light, so the translation draws it unless asked.
 const RETIRED: &[(&str, &str)] = &[
     ("43e24028d4a1faef.pixel", "LARP_REPLACE_VODKA_GRAPHICS"),
     ("43fc2af1f70920f1.pixel", "LARP_REPLACE_VODKA_GRAPHICS"),
@@ -640,6 +646,8 @@ const RETIRED: &[(&str, &str)] = &[
     ("456f02b52910aabc.pixel", "LARP_REPLACE_VODKA_GRAPHICS"),
     ("f841ad74ec6e7367.mesh", "LARP_REPLACE_VODKA_GRAPHICS"),
     ("5bd95fdec765c0d6.mesh", "LARP_REPLACE_VODKA_GRAPHICS"),
+    ("1cd9bc634417a981.pixel", "LARP_REPLACE_DEFERRED_LIGHTING"),
+    ("78a7a69c077ecfdc.pixel", "LARP_REPLACE_DEFERRED_LIGHTING"),
 ];
 
 /// The switches of [`RETIRED`], each once.
@@ -684,6 +692,8 @@ fn retired_replacements_match_whole_names_only() {
     assert_eq!(retired_switch("f841ad74ec6e7367.mesh.views"), Some("LARP_REPLACE_VODKA_GRAPHICS"));
     assert_eq!(retired_switch("43e24028d4a1faef.pixelx.dxil"), None);
     assert_eq!(retired_switch("43e24028d4a1faef.compute.dxil"), None);
+    assert_eq!(retired_switch("1cd9bc634417a981.pixel.dxil"), Some("LARP_REPLACE_DEFERRED_LIGHTING"));
+    assert_eq!(retired_switches(), ["LARP_REPLACE_VODKA_GRAPHICS", "LARP_REPLACE_DEFERRED_LIGHTING"]);
     assert_eq!(retired_switch("7c649c422f6208e4.pixel.dxil"), None);
     assert_eq!(retired_switch("940c2635dc1312f4.compute.dxil"), None);
 }
