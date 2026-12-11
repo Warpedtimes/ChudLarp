@@ -1,7 +1,7 @@
 @echo off
-rem ChudLarp v1.1.0 launcher template (keyboard + mouse, frame generation 2x).
+rem ChudLarp v2.0.0 launcher template (keyboard + mouse, frame generation 2x).
 rem Put this .bat in the GTA VI folder (the one with game\game_scarlett_master.exe).
-rem Edit LR below: the folder holding bin-chudlarp-1.1.0 (larp.exe + dlss + streamline + shader-replace),
+rem Edit LR below: the folder holding bin-chudlarp-2.0.0 (larp.exe + dlss + streamline + shader-replace),
 rem the shader cache, data (saves/settings) and controls.ini.
 rem Usage: "ChudLarp.bat"        -> frame generation 2x
 rem        "ChudLarp.bat" nofg   -> frame generation off (lowest input lag)
@@ -10,10 +10,10 @@ setlocal
 set "LR=%USERPROFILE%\Larp"
 set "GAME=%~dp0game\game_scarlett_master.exe"
 
-set "LARP_CACHE_DIR=%LR%\cache-chudlarp"
+set "LARP_CACHE_DIR=%LR%\cache-chudlarp-2"
 set "LARP_DATA_DIR=%LR%\data"
-set "LARP_DLSS_PATH=%LR%\bin-chudlarp-1.1.0\dlss"
-set "LARP_SHADER_REPLACE=%LR%\bin-chudlarp-1.1.0\shader-replace"
+set "LARP_DLSS_PATH=%LR%\bin-chudlarp-2.0.0\dlss"
+set "LARP_SHADER_REPLACE=%LR%\bin-chudlarp-2.0.0\shader-replace"
 set "LARP_CONTROLS_INI=%LR%\controls.ini"
 
 rem --- Controls: keyboard + mouse, PC key caps shown in the game's prompts ---
@@ -83,13 +83,14 @@ set "LARP_TRIM_V2=1"
 set "LARP_TEXHEAP_FIT=1"
 set "LARP_COMMITTED_RT_PLACED_TEST=1"
 rem v1.1.0: submissions on a worker thread (#5706), steadier lows.
+rem v2.0.0: new shader cache folder (cache-chudlarp-2): the first start recompiles shaders.
 set "LARP_SUBMIT_AHEAD=1"
 rem DLSS colour clamp (LARP_DLSS_SANITIZE) and title mask (LARP_DLSS_MASK) are on by default in this build.
 if not exist "%LR%\logs" mkdir "%LR%\logs"
-echo Starting GTA VI (ChudLarp v1.1.0, keyboard + mouse, frame generation %LARP_FRAME_GENERATION%)
+echo Starting GTA VI (ChudLarp v2.0.0, keyboard + mouse, frame generation %LARP_FRAME_GENERATION%)
 echo In game: F10 settings, F9 performance panel, F7 first person, F11 soft triggers, Alt+Enter fullscreen
 pushd "%LR%"
-"%LR%\bin-chudlarp-1.1.0\larp.exe" run "%GAME%" --console series-s --stream-budget 2900 --execute 2> "%LR%\logs\play-chudlarp.log"
+"%LR%\bin-chudlarp-2.0.0\larp.exe" run "%GAME%" --console series-s --stream-budget 2900 --execute 2> "%LR%\logs\play-chudlarp.log"
 set "RC=%ERRORLEVEL%"
 popd
 if not "%RC%"=="0" pause

@@ -4,7 +4,7 @@ A benchmarked performance fork of [LarpCity `larp`](https://github.com/larpcity/
 
 Every change in this fork was measured before it went in. Anything that cost fps or picture quality was left out.
 
-**Latest:** [v1.0.0](https://github.com/Warpedtimes/ChudLarp/releases/tag/v1.0.0), based on larpcity `main` 712074e.
+**Latest:** v2.0.0, based on larpcity `main` cc87ef84 (2026-12-10). See the [changelog](CHANGELOG-CHUDLARP.md).
 
 ## Results
 
@@ -24,7 +24,7 @@ Measured on an RTX 4060 8 GB with a Ryzen 7 9800X3D at 1080p: DLSS 0.58 preset M
   - Warp's DLSS colour clamp.
 - A fat LTO + PGO build.
 - Keyboard and mouse quality of life:
-  - Space selects in menus, and the arrow keys switch tabs.
+  - Space selects in menus, the arrow keys switch tabs, and A / D press D-pad Left / Right (Jason / Lucia, map options).
   - The weapon wheel follows the mouse; scroll picks options inside a slot.
   - F11 soft triggers.
 

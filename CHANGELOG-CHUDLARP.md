@@ -2,6 +2,19 @@
 
 Versions are `MAJOR.MINOR.PATCH` (see CHUDLARP.md §1). Benchmarks use base fps with FG 2x and 3 minutes in the world, on a 9800X3D + RTX 4060 8 GB at 1080p with DLSS 0.58 preset M.
 
+## v2.0.0 — 2026-12-11
+- **New shader cache (MAJOR):** the first start after upgrading recompiles shaders. Use a fresh cache folder.
+- Merged larpcity main cc87ef84 (about 190 commits, 90+ PRs), including:
+  - #5460 t252 shift packing and IR passes (replaces our #2692);
+  - #5457 RT replacement shaders at -O3, with fp16 and Load4;
+  - #1025 finals refresh without O(n²) work; #1485 deduplicated global barriers; #2776 packed descriptor words; #3035 one mip trim per frame;
+  - #5193 DLSS-G with letterbox bars; #3372 bounded card waits; the sun-shadow squares fix.
+- Added #5655: texture views are made before their readers (ends Xid 109 hangs on NVIDIA).
+- Added opt-in #5708 `LARP_DRIVER_CACHE_QUIET=1`: trims NVIDIA's shader-cache working set. Helps with low-memory stops on 16–32 GB PCs.
+- From VODKA v0.5.4: DLSS-G's out-of-VRAM warning on 8 GB cards is no longer treated as an error.
+- Keyboard: in menus and on the map, A / D press D-pad Left / Right (pick Jason / Lucia), while the arrows still switch tabs. On the map, A / D no longer pan. Settings `ui_left` / `ui_right`.
+- Day save (RTX 4060, settings below): 35.2 fps, 1% low 25.4. This is a different scene from the city runs above, so the numbers don't compare directly.
+
 ## v1.1.0 — 2026-12-11
 - Added #5706: the title's submissions go to a worker thread (`LARP_SUBMIT_AHEAD=1`, on in the launcher template). City 35.1–35.5 fps with steadier 1% lows (29.5 vs 25.7 in paired runs). Prologue unchanged at 42.1.
 - Added #5124: retries instead of crashing when video memory runs out.
