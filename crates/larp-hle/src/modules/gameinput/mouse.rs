@@ -3959,6 +3959,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let in_list = MENU_IN_LIST.load(Ordering::Relaxed);
     if ui_screen {
         buttons = ui_remap(&cfg, keys, mb, buttons, tab_screen && !in_list);
+        // Local: on the map, `ui_left` / `ui_right` keys (A / D) only press the
+        // d-pad, not also pan the map with the left stick.
+        if map_open
+            && tab_screen
+            && !in_list
+            && (any_bound_vk_held(keys, mb, &cfg.ui_left_vks) || any_bound_vk_held(keys, mb, &cfg.ui_right_vks))
+        {
+            left_x = 0.0;
+        }
     }
     let was = MENU_PREV_BUTTONS.swap(buttons, Ordering::Relaxed);
     if tab_screen {
