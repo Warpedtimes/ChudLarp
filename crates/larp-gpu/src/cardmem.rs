@@ -597,8 +597,11 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`): on a card whose
-/// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
-/// so a card with room keeps a host copy of its own for each resource.
+/// budget is under [`SHARE_UNDER`], or under [`SHARE_POOL_UNDER`] (12 GB
+/// cards) where the copies are laid out in tiles (`crate::poolheap`
+/// `tiled_layout`: Windows NVIDIA). Sharing saves memory and nothing else,
+/// so a card with room (16 GB and up) keeps a host copy of its own for each
+/// resource.
 /// `LARP_ALIAS_SHARE=1` or `0` (also `true`/`on`/`yes` or `false`/`off`/`no`)
 /// says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
@@ -609,9 +612,43 @@ pub(crate) fn share_pool() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => figures().is_some_and(|f| {
+            *BY_BUDGET.get_or_init(|| {
+                let share = shares_by_budget(f.budget, crate::poolheap::tiled_layout());
+                tracing::info!(
+                    share,
+                    budget_mb = f.budget >> 20,
+                    under_mb = SHARE_POOL_UNDER >> 20,
+                    "alias pool: host copies share memory where the title's resources share pages (by the card's \
+                     budget; LARP_ALIAS_SHARE=0|1 says it for the run)"
+                );
+                share
+            })
+        }),
     })
 }
+
+/// [`share_pool`]'s rule by the card's budget, and whether the copies are
+/// laid out in tiles.
+fn shares_by_budget(budget: u64, tiled: bool) -> bool {
+    budget < SHARE_UNDER || (tiled && budget < SHARE_POOL_UNDER)
+}
+
+/// The budget under which the alias pool's host copies share memory
+/// ([`share_pool`]) when the launch does not say and they are laid out in
+/// tiles. 13 GiB takes in every 12 GB card (a system budget of about 11 GB)
+/// and leaves out 16 GB ones (about 15). Under [`SHARE_UNDER`] before: a
+/// 12 GB card then held a host copy of every pool resource, 1.0-1.4 GB more
+/// of its memory at a 4K output for the same picture and frame rate
+/// (larpcity/larp #3560: an RTX 4070 Ti, Series X, DLSS Quality 2560x1440
+/// to 3840x2160, frame generation off: local memory 10,134 MiB without
+/// sharing, 8,721 MiB with it, average 26.19 against 26.26 fps, p95 38.55
+/// against 38.50 ms; placed copies then, tiles hold less again, #5693).
+/// Only with tiles: there two copies overlap only on the tiles of pages the
+/// title has them share, where placed copies that share one page may
+/// overlap over their whole ranges, which is what showed fringes along
+/// water edges (larpcity/larp #5320, VODKA #215) on 8 and 10 GB cards.
+const SHARE_POOL_UNDER: u64 = 13 << 30;
 
 /// Whether the small host copies are packed into heaps they share
 /// (`crate::copyheaps`): on an AMD card whose budget is under
@@ -649,7 +686,7 @@ fn packs_on(amd: bool, wine: bool, budget: u64) -> bool {
 
 /// Parses `LARP_ALIAS_SHARE` using the shared switch words (case-insensitive,
 /// surrounding whitespace ignored). Blank or unrecognised values return `None`
-/// so the automatic `< 10 GiB` budget rule applies.
+/// so the automatic budget rule ([`SHARE_POOL_UNDER`]) applies.
 fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
     match larp_core::switch::word_in("LARP_ALIAS_SHARE", value, &["1", "true", "on", "yes", "0", "false", "off", "no"]) {
         Some("1" | "true" | "on" | "yes") => Some(true),
@@ -658,10 +695,10 @@ fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
     }
 }
 
-/// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
+/// The budget under which the small host copies are packed ([`pack_copies`])
+/// and, before [`SHARE_POOL_UNDER`], the alias pool shared: as a Series S,
+/// with a host copy each, the layer held 9.4 to 9.7 GB on the card. (The
+/// system's budget is under the card's size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
@@ -863,6 +900,19 @@ mod tests {
         assert!(!packs_on(true, true, gb(6) + (512 << 20)));
         assert!(!packs_on(true, true, gb(10) - 1));
         assert!(!packs_on(false, true, gb(6)));
+    }
+
+    #[test]
+    fn twelve_gb_cards_share_the_alias_pool_and_sixteen_gb_ones_do_not() {
+        const MB: u64 = 1 << 20;
+        for tiled in [false, true] {
+            assert!(shares_by_budget(7_000 * MB, tiled), "8 GB");
+            assert!(shares_by_budget(9_000 * MB, tiled), "10 GB");
+            assert!(!shares_by_budget(14_900 * MB, tiled), "16 GB");
+            assert!(!shares_by_budget(22_500 * MB, tiled), "24 GB");
+        }
+        assert!(shares_by_budget(11_400 * MB, true), "12 GB, tiles");
+        assert!(!shares_by_budget(11_400 * MB, false), "12 GB, placed");
     }
 
     #[test]
