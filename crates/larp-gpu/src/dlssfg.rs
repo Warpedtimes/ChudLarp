@@ -1402,6 +1402,12 @@ struct Presenting {
     owed: Owed,
     /// Closed-loop GPU-work-midpoint pacer for single-queue 2x FG (`LARP_FG_MIDFRAME`).
     mid: Midframe,
+    /// DLSS-G's evaluation on a compute queue of its own (`LARP_FG_ASYNC`).
+    fg: Option<AsyncFg>,
+    /// The generation sent to that queue and not yet waited for by the
+    /// graphics queue: its fence value (0: not sent), the pictures and the
+    /// colour without the interface it names.
+    fg_pending: Option<(u64, Arc<Pictures>, Option<ID3D12Resource>)>,
 }
 
 static MIDFRAME_LISTS: AtomicUsize = AtomicUsize::new(0);
@@ -1651,6 +1657,8 @@ impl Presenting {
             anchor: None,
             owed: Owed::None,
             mid: Midframe::new(),
+            fg: None,
+            fg_pending: None,
         })
     }
 
@@ -1750,6 +1758,7 @@ impl Presenting {
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown) {
+        self.settle_async(host);
         let Some(pictures) = self.pictures.clone() else { return };
         let pacing = PACING.with(std::cell::Cell::get);
         // A picture owed and not yet taken by the pacer goes first, in
@@ -1832,6 +1841,7 @@ impl Presenting {
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
+        self.settle_async(host);
         MIDFRAME_TARGET.store(0, Release);
         self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
@@ -1861,6 +1871,12 @@ impl Presenting {
         // SAFETY: our fence.
         while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
             std::thread::sleep(Duration::from_micros(200));
+        }
+        if let Some(fg) = &self.fg {
+            // SAFETY: our fence.
+            while unsafe { fg.fence.GetCompletedValue() } < fg.value && Instant::now() < until {
+                std::thread::sleep(Duration::from_micros(200));
+            }
         }
     }
 
@@ -2430,6 +2446,7 @@ fn switch(
             // The last frame's own picture before the caller presents this
             // one; then nothing of ours runs when all of it is released.
             p.catch_up(host);
+            p.settle_async(host);
             p.wait();
             p.land();
         }
@@ -2603,6 +2620,8 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+    p.settle_async(host);
+    let async_ngx = fg_async() && generator == Generator::Dlss;
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2650,6 +2669,11 @@ pub(crate) fn present(
                     )]);
                 }
                 zones.mark(list, feature.made_for.generator.card_name());
+                if async_ngx && matches!(feature.of, Of::Ngx(_)) {
+                    // Evaluated on the compute queue (below); the pictures go
+                    // back to rest when it is waited for (`settle_async`).
+                    return;
+                }
                 match &feature.of {
                     Of::Ngx(ngx) => {
                         let evaluation = Evaluation {
@@ -2749,6 +2773,39 @@ pub(crate) fn present(
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
+    // `LARP_FG_ASYNC`: the evaluation on the compute queue, behind that list.
+    let mut sent_async = None;
+    if ran && async_ngx && failure.is_none() {
+        if let Some(Of::Ngx(ngx)) = feature.as_ref().map(|f| &f.of) {
+            let evaluation = Evaluation {
+                feature: ngx,
+                pictures: &pictures,
+                inputs: &inputs,
+                view: &view,
+                clip_to_earlier: single(&view.clip_to_clip_of(&earlier)),
+                earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
+                reset,
+                count: each,
+                hudless: hudless.as_ref(),
+            };
+            let mut why = None;
+            let value = p.run_async(host, |list| {
+                for index in 1..=each {
+                    let result = evaluate(list, &evaluation, index);
+                    if !succeeded(result) {
+                        why = Some(evaluation_failure(result));
+                        break;
+                    }
+                }
+            });
+            failure = why;
+            if value.is_none() && failure.is_none() {
+                failure = Some("frame generation's compute queue did not take the evaluation".to_owned());
+            }
+            p.fg_pending = Some((value.unwrap_or(0), pictures.clone(), hudless.clone()));
+            sent_async = value.filter(|_| failure.is_none());
+        }
+    }
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     match made {
@@ -2806,6 +2863,22 @@ pub(crate) fn present(
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     crate::host::frames_generated();
+    if let Some(sent_async) = sent_async {
+        // On the compute queue: the first generated picture a few ms on, so
+        // what the title sends meanwhile runs beside the generation.
+        let delay = fg_async_delay().min(p.interval / (3 * (each + 1)));
+        p.anchor = None;
+        let _ = sent_async;
+        p.waiting.push_back((now + delay, Shown::Generated(0)));
+        let step = p.interval / (each + 1);
+        for k in 1..each {
+            p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
+        }
+        p.waiting.push_back((now + step * each, Shown::Kept));
+        drop(presenting);
+        WAITING.notify_one();
+        return true;
+    }
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     let before = p.sent;
@@ -2832,6 +2905,175 @@ pub(crate) fn present(
     true
 }
 
+/// ChudLarp `LARP_FG_ASYNC=1`: DLSS frame generation's evaluation runs on a
+/// compute queue of its own, beside the title's next frame, and the first
+/// generated picture is shown a few ms after the title's present
+/// (`LARP_FG_ASYNC_DELAY_MS`, 4 by default, at most a third of a step): what
+/// the title sends to the graphics queue in between runs while the
+/// generation does, where the graphics queue used to wait for it.
+fn fg_async() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FG_ASYNC").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("frame generation: DLSS-G evaluated on a compute queue of its own (LARP_FG_ASYNC=1)");
+        }
+        on
+    })
+}
+
+fn fg_async_delay() -> Duration {
+    static MS: OnceLock<f32> = OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        std::env::var("LARP_FG_ASYNC_DELAY_MS").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(4.0).clamp(0.0, 20.0)
+    });
+    Duration::from_micros((ms * 1000.0) as u64)
+}
+
+/// The compute queue of `LARP_FG_ASYNC`, its fence and lists, and the
+/// generation sent to it and not yet waited for by the graphics queue
+/// (its fence value, 0 if it was not sent; the pictures and the colour
+/// without the interface it names).
+struct AsyncFg {
+    queue: windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    value: u64,
+    lists: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64)>,
+}
+
+impl AsyncFg {
+    fn new(host: &Host) -> Option<AsyncFg> {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_PRIORITY_HIGH,
+        };
+        let desc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+            ..Default::default()
+        };
+        // SAFETY: plain object creation.
+        let made = unsafe {
+            (|| -> windows::core::Result<AsyncFg> {
+                Ok(AsyncFg {
+                    queue: host.device.CreateCommandQueue(&desc)?,
+                    fence: host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                    value: 0,
+                    lists: Vec::new(),
+                })
+            })()
+        };
+        match made {
+            Ok(fg) => {
+                tracing::info!("frame generation: its compute queue made (LARP_FG_ASYNC)");
+                Some(fg)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "frame generation: no compute queue; evaluated on the graphics queue");
+                None
+            }
+        }
+    }
+}
+
+impl Presenting {
+    /// Records with `record` into a compute list of ours and runs it on the
+    /// compute queue behind our fence's last value (the list that copied the
+    /// title's picture). The fence value behind it, if it ran.
+    fn run_async(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<u64> {
+        use windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        if self.fg.is_none() {
+            self.fg = AsyncFg::new(host);
+        }
+        let (behind, sent) = (self.fence.clone(), self.sent);
+        let fg = self.fg.as_mut()?;
+        // SAFETY: our fence.
+        let finished = unsafe { fg.fence.GetCompletedValue() };
+        let index = match fg.lists.iter().position(|l| l.2 <= finished) {
+            Some(i) => i,
+            None => {
+                // SAFETY: plain object creation.
+                let made = unsafe {
+                    (|| -> windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
+                        let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
+                        let list: ID3D12GraphicsCommandList =
+                            host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None)?;
+                        list.Close()?;
+                        Ok((allocator, list))
+                    })()
+                };
+                match made {
+                    Ok((a, l)) => {
+                        fg.lists.push((a, l, 0));
+                        fg.lists.len() - 1
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "frame generation: no compute list");
+                        return None;
+                    }
+                }
+            }
+        };
+        let value = fg.value + 1;
+        let (allocator, list, _) = &fg.lists[index];
+        // SAFETY: the list's last run has finished; it is closed before it runs;
+        // the compute queue waits for our graphics list before it.
+        let ran = unsafe {
+            (|| -> windows::core::Result<()> {
+                allocator.Reset()?;
+                list.Reset(allocator, None)?;
+                record(list);
+                list.Close()?;
+                fg.queue.Wait(&behind, sent)?;
+                fg.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                fg.queue.Signal(&fg.fence, value)
+            })()
+        };
+        match ran {
+            Ok(()) => {
+                fg.value = value;
+                fg.lists[index].2 = value;
+                Some(value)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "frame generation: the compute list did not run");
+                None
+            }
+        }
+    }
+
+    /// The generation sent to the compute queue, if one waits: the graphics
+    /// queue waits for it there, and our pictures go back to their states of
+    /// rest, before anything of ours shows or names them again.
+    fn settle_async(&mut self, host: &Host) {
+        let Some((value, pictures, hudless)) = self.fg_pending.take() else { return };
+        if let (true, Some(fg)) = (value > 0, self.fg.as_ref()) {
+            let fence = fg.fence.clone();
+            // SAFETY: our fence, at a value the compute queue signals.
+            let _ = host.with_queue(crate::queues::GRAPHICS, |queue| unsafe { queue.Wait(&fence, value) });
+        }
+        self.run(host, CARD_KEPT, |list, _| {
+            // SAFETY: an open list of ours; our pictures in the states the
+            // generating list left them in.
+            unsafe {
+                let to_show: Vec<_> = pictures
+                    .generated
+                    .iter()
+                    .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
+                    .collect();
+                list.ResourceBarrier(&to_show);
+                if let Some(hudless) = &hudless {
+                    list.ResourceBarrier(&[transition(
+                        hudless,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                }
+                list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
+            }
+        });
+    }
+}
+
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
@@ -2844,6 +3086,9 @@ pub(crate) fn before_resize() {
     p.anchor = None;
     p.anew = true;
     p.earlier = None;
+    if let Some(host) = crate::host::host() {
+        p.settle_async(host);
+    }
     p.wait();
 }
 
