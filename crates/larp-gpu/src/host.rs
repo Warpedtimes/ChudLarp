@@ -12368,6 +12368,16 @@ impl Host {
     /// frame-generation pacer thread cannot race `IDXGISwapChain::Present`
     /// against concurrent `ExecuteCommandLists`/`Signal` on `queues[GRAPHICS]`.
     pub(crate) fn present_swap_chain(&self, swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
+        // On a present queue of its own (`crate::presentq`): behind the graphics queue's work so far.
+        if let Some(pq) = crate::presentq::get() {
+            pq.after_graphics(self);
+        }
+        self.present_swap_chain_own(swap_chain)
+    }
+
+    /// As [`Host::present_swap_chain`], for frame generation's own pictures:
+    /// what they wait for is on the present queue already (`crate::dlssfg`).
+    pub(crate) fn present_swap_chain_own(&self, swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
         with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
             // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
             unsafe { swap_chain.Present(0, present_flags()) }
@@ -19149,6 +19159,9 @@ impl Host {
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            if let Some(pq) = crate::presentq::get() {
+                pq.idle();
+            }
             crate::slfg::resizing();
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
@@ -19451,7 +19464,13 @@ impl Host {
                         .cast::<IDXGISwapChain3>()?
                 }
                 None => factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                    .CreateSwapChainForHwnd(
+                        crate::presentq::make(&self.device).map_or(&self.queues[crate::queues::GRAPHICS], |pq| &pq.queue),
+                        hwnd,
+                        &desc,
+                        None,
+                        None,
+                    )?
                     .cast::<IDXGISwapChain3>()?,
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);

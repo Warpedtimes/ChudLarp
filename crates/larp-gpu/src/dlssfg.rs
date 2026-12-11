@@ -1733,7 +1733,14 @@ impl Presenting {
                 record(&own.list, &own.zones);
                 own.zones.close(host, &own.list);
                 own.list.Close()?;
-                host.run_own(&own.list, &self.fence, self.sent + 1)
+                match crate::presentq::get() {
+                    // SAFETY: a closed list of ours on the present queue, our fence behind it.
+                    Some(pq) => {
+                        pq.queue.ExecuteCommandLists(&[Some(own.list.cast()?)]);
+                        pq.queue.Signal(&self.fence, self.sent + 1)
+                    }
+                    None => host.run_own(&own.list, &self.fence, self.sent + 1),
+                }
             })()
         };
         match ran {
@@ -2621,6 +2628,10 @@ pub(crate) fn present(
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
     p.settle_async(host);
+    if let Some(pq) = crate::presentq::get() {
+        // The title's picture and the planes over it, made on the graphics queue.
+        pq.after_graphics(host);
+    }
     let async_ngx = fg_async() && generator == Generator::Dlss;
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
@@ -3049,7 +3060,14 @@ impl Presenting {
         if let (true, Some(fg)) = (value > 0, self.fg.as_ref()) {
             let fence = fg.fence.clone();
             // SAFETY: our fence, at a value the compute queue signals.
-            let _ = host.with_queue(crate::queues::GRAPHICS, |queue| unsafe { queue.Wait(&fence, value) });
+            match crate::presentq::get() {
+                Some(pq) => {
+                    let _ = unsafe { pq.queue.Wait(&fence, value) };
+                }
+                None => {
+                    let _ = host.with_queue(crate::queues::GRAPHICS, |queue| unsafe { queue.Wait(&fence, value) });
+                }
+            }
         }
         self.run(host, CARD_KEPT, |list, _| {
             // SAFETY: an open list of ours; our pictures in the states the
@@ -3133,7 +3151,7 @@ fn present_to(swap_chain: &IDXGISwapChain3) {
     // (`nvwgf2umx.dll` crash #4785 / #2568); the pacer and the title's
     // thread both present here.
     let hr = match crate::host::host() {
-        Some(host) => host.present_swap_chain(swap_chain),
+        Some(host) => host.present_swap_chain_own(swap_chain),
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         None => unsafe { swap_chain.Present(0, crate::host::present_flags()) },
     };
