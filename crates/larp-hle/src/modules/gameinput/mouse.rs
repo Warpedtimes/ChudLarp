@@ -604,36 +604,6 @@ struct Bindings {
     right_drag_vks: Vec<u8>,
     /// Pilot-seat keys. None by default.
     flight: FlightBinds,
-    /// Local: keys that press A instead of their own binding while a menu-like
-    /// screen is up (`ui_accept`, e.g. Space jumps in play and selects in menus).
-    ui_accept_vks: Vec<u8>,
-    /// Local: keys that press LB / RB instead of their own binding while a
-    /// menu-like screen is up (`ui_lb` / `ui_rb`, e.g. the arrows switch
-    /// menu and phone tabs). None by default.
-    ui_lb_vks: Vec<u8>,
-    ui_rb_vks: Vec<u8>,
-    /// Local: keys that press D-pad Left / Right on a menu-like screen
-    /// (`ui_left` / `ui_right`, e.g. A / D pick Jason / Lucia while the arrows
-    /// switch tabs). None by default.
-    ui_left_vks: Vec<u8>,
-    ui_right_vks: Vec<u8>,
-    /// Local: extra HUD component hashes that count as a menu-like screen (`ui_hud`, hex).
-    ui_hud_hashes: Vec<u32>,
-}
-
-fn parse_hud_hashes(custom: &HashMap<String, String>) -> Vec<u32> {
-    custom
-        .get("ui_hud")
-        .map(|raw| {
-            raw.split(',')
-                .filter_map(|p| {
-                    let p = p.trim();
-                    let p = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")).unwrap_or(p);
-                    u32::from_str_radix(p, 16).ok()
-                })
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 fn parse_vk(name: &str) -> Option<u8> {
@@ -1055,12 +1025,6 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
             fire: optional_keys(&["flight_fire", "flightfire"]),
             gear: optional_keys(&["flight_gear", "flightgear"]),
         },
-        ui_accept_vks: optional_keys(&["ui_accept"]),
-        ui_lb_vks: optional_keys(&["ui_lb"]),
-        ui_rb_vks: optional_keys(&["ui_rb"]),
-        ui_left_vks: optional_keys(&["ui_left"]),
-        ui_right_vks: optional_keys(&["ui_right"]),
-        ui_hud_hashes: parse_hud_hashes(custom),
     }
 }
 
@@ -1261,10 +1225,7 @@ fn store() -> &'static Mutex<LiveStore> {
             .or_else(|| env_f32("LARP_STICK_DRAG_RANGE"))
             .unwrap_or(DEFAULT_DRAG_RANGE)
             .clamp(50.0, 5000.0);
-        // #4559: on by default; `wheel_phone_back = 0` keeps Ctrl a lean key at the wheel.
-        let wheel_phone_back = custom.get("wheel_phone_back").is_none_or(|v| on_off(v));
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
-        WHEEL_PHONE_BACK.store(wheel_phone_back, Ordering::Relaxed);
         WHEEL_RADIAL_PANELS.store(wheel_radial_panels, Ordering::Relaxed);
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
@@ -2067,11 +2028,7 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     vec![
         (C::Menu, keys(MENU)),
         (C::View, keys(VIEW)),
-        // Local: A prompts name the keys that press A everywhere (Shift /
-        // Enter) before the `ui_accept` keys (Space), which press A only on a
-        // menu-like screen: in play Space is jump, and an in-world A prompt
-        // (a repair, a pick-up) labelled Space could not be answered with it.
-        (C::A, then(keys(A), &cfg.ui_accept_vks)),
+        (C::A, keys(A)),
         (C::B, keys(B)),
         (C::X, keys(X)),
         (C::Y, keys(Y)),
@@ -2164,37 +2121,6 @@ pub fn weapon_read_wanted() -> bool {
 
 /// On foot and unarmed, LMB also presses X (melee) when `lmb_melee` is on.
 /// Unknown weapon state: nothing, so hip fire never reloads.
-/// Local diagnostics (`LARP_HUD_LOG=1`): logs the shown HUD components when
-/// they change (at most every 250 ms), to find a screen's hash for `ui_hud`.
-fn hud_log(ui_screen: bool) {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var("LARP_HUD_LOG").is_ok_and(|v| v.trim() == "1"));
-    static STATE: std::sync::Mutex<(u64, Vec<u32>)> = std::sync::Mutex::new((0, Vec::new()));
-    if !*ON {
-        return;
-    }
-    let now = super::now();
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if now.saturating_sub(state.0) < 250_000 {
-        return;
-    }
-    state.0 = now;
-    let shown = crate::mousehook::visible_hud_hashes();
-    if shown != state.1 {
-        let added: Vec<String> = shown.iter().filter(|h| !state.1.contains(h)).map(|h| format!("{h:#010x}")).collect();
-        let removed: Vec<String> = state.1.iter().filter(|h| !shown.contains(h)).map(|h| format!("{h:#010x}")).collect();
-        tracing::info!(
-            ?added,
-            ?removed,
-            shown = shown.len(),
-            ui_screen,
-            camera_live = crate::mousehook::camera_live(),
-            "hud log: shown HUD components changed"
-        );
-        state.1 = shown;
-    }
-}
-
 fn apply_lmb_melee(on_foot: bool, wheel_open: bool, mb: u32, enabled: bool, unarmed: Option<bool>, buttons: &mut u32) {
     if enabled && on_foot && !wheel_open && mb & MB_LEFT != 0 && unarmed == Some(true) {
         *buttons |= X;
@@ -2993,12 +2919,7 @@ pub fn handle_window_message(
                 && !menu_open
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
             {
-                if wparam == 0x7A /* VK_F11 */ {
-                    // Local: soft triggers (the gym's slow lower, and the like).
-                    let next = !SOFT_TRIGGERS.fetch_xor(true, Ordering::SeqCst);
-                    tracing::info!(active = next, "mouse: soft triggers toggled (F11)");
-                    return true;
-                } else if wparam == 0x74 /* VK_F5 */ {
+                if wparam == 0x74 /* VK_F5 */ {
                     let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
                     tracing::info!(active = next, "mouse: force on-foot mode toggled (F5)");
                     return true;
@@ -3142,32 +3063,6 @@ fn any_bound_vk_held(keys: &[KeyState], mb: u32, vks: &[u8]) -> bool {
     vks.iter().any(|&vk| bound_vk_held(keys, mb, vk))
 }
 
-/// Local: on a menu-like screen, held `ui_accept` / `ui_lb` / `ui_rb` keys
-/// press A / LB / RB instead of the buttons they are bound to in play (Space
-/// selects instead of jumping, the arrows switch tabs instead of moving the
-/// d-pad left / right). `tabs`: whether the `ui_lb` / `ui_rb` keys count
-/// here (menus proper, not the phone).
-fn ui_remap(cfg: &Bindings, keys: &[KeyState], mb: u32, mut buttons: u32, tabs: bool) -> u32 {
-    for (vks, target, on) in [
-        (&cfg.ui_accept_vks, A, true),
-        (&cfg.ui_lb_vks, LEFT_SHOULDER, tabs),
-        (&cfg.ui_rb_vks, RIGHT_SHOULDER, tabs),
-        (&cfg.ui_left_vks, LEFT, tabs),
-        (&cfg.ui_right_vks, RIGHT, tabs),
-    ] {
-        if !on || vks.is_empty() || !any_bound_vk_held(keys, mb, vks) {
-            continue;
-        }
-        for &(vk, bit) in &cfg.buttons {
-            if vks.contains(&vk) && bound_vk_held(keys, mb, vk) {
-                buttons &= !bit;
-            }
-        }
-        buttons |= target;
-    }
-    buttons
-}
-
 fn held_f32(keys: &[KeyState], mb: u32, vks: &[u8]) -> f32 {
     if any_bound_vk_held(keys, mb, vks) { 1.0 } else { 0.0 }
 }
@@ -3186,52 +3081,6 @@ fn is_mouse_vk(vk: u8) -> bool {
 /// `F5` temporarily overrides `keyboard_driving` back to on-foot bindings
 /// (useful in scripted vehicle seats where the game expects normal prompts).
 static FORCE_ON_FOOT_MODE: AtomicBool = AtomicBool::new(false);
-
-/// Local: how long a first stick click waits for the other (L3 + R3).
-const STICK_CHORD_MS: u64 = 150;
-/// Local: the stick chord's state: bits 0-31 the click held back (LEFT_STICK or
-/// RIGHT_STICK, 0 = none), bits 32-63 the ms (since STICK_CHORD_EPOCH) it waits until.
-static STICK_CHORD: AtomicU64 = AtomicU64::new(0);
-/// Local: the stick bits the title was last given, to see new presses.
-static STICK_CHORD_PREV: AtomicU32 = AtomicU32::new(0);
-static STICK_CHORD_EPOCH: OnceLock<Instant> = OnceLock::new();
-
-/// Local: [`STICK_CHORD_MS`] grace for L3 + R3 pressed at nearly the same time.
-fn stick_chord(buttons: u32) -> u32 {
-    let both = LEFT_STICK | RIGHT_STICK;
-    let held = buttons & both;
-    let now = STICK_CHORD_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
-    let state = STICK_CHORD.load(Ordering::Relaxed);
-    let (waiting, until) = (state as u32, state >> 32);
-    let prev = STICK_CHORD_PREV.load(Ordering::Relaxed);
-    let mut out = held;
-    if held == both {
-        // Both down: give both (at once, if one was held back).
-        STICK_CHORD.store(0, Ordering::Relaxed);
-    } else if waiting != 0 {
-        if now < until && held == waiting {
-            out = 0; // still waiting for the other click
-        } else if held == 0 {
-            // Released while waiting: a tap. Give it now (one poll at least).
-            out = waiting;
-            STICK_CHORD.store(0, Ordering::Relaxed);
-        } else {
-            STICK_CHORD.store(0, Ordering::Relaxed); // waited long enough
-        }
-    } else if held != 0 && held & !prev != 0 && prev & both == 0 {
-        // A first click with the other up: hold it back for a moment.
-        STICK_CHORD.store(u64::from(held) | (now + STICK_CHORD_MS) << 32, Ordering::Relaxed);
-        out = 0;
-    }
-    STICK_CHORD_PREV.store(if out == 0 && STICK_CHORD.load(Ordering::Relaxed) != 0 { held } else { out }, Ordering::Relaxed);
-    buttons & !both | out
-}
-
-/// Local: whether A has gone into a menu tab's list (the arrows are the d-pad
-/// there, not the tab switches); see the arrow tabs where `ui_remap` is called.
-static MENU_IN_LIST: AtomicBool = AtomicBool::new(false);
-/// Local: the pad buttons of the last poll, for A / B press edges on menu screens.
-static MENU_PREV_BUTTONS: AtomicU32 = AtomicU32::new(0);
 
 fn mouse_stick_holds(
     cfg: &Bindings,
@@ -3258,11 +3107,6 @@ fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     if len > 1.0 { (x / len, y / len) } else { (x, y) }
 }
 
-/// Shift / Ctrl (either side): the lean keys at the wheel.
-fn is_lean_key(vk: u8) -> bool {
-    matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3)
-}
-
 /// A key (or mouse button) bound to LB, the weapon / item wheel, is held.
 fn lb_key_held(cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
     cfg.buttons
@@ -3287,17 +3131,13 @@ fn eval_buttons(
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
     // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
     // enables/disables Auto Drive as prompted on screen.
-    // In Cinematic Camera and the title's other non-gameplay vehicle cameras
-    // (body / mod shop menus) Shift / Ctrl keep their on-foot bindings too, so
-    // Classic PC Ctrl is B (back / exit) there (#3227, #3449; from #3247 by guhttps).
-    let lean_key = is_lean_key;
-    let lean_active = driving && !cinematic;
-    let handbrake_active = lean_active && cfg.handbrake_vk != 0;
+    let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
+    let handbrake_active = driving && !cinematic && cfg.handbrake_vk != 0;
     let mut buttons = cfg
         .buttons
         .iter()
         .filter(|&&(vk, _)| {
-            !(lean_active && lean_key(vk))
+            !(driving && lean_key(vk))
                 && !(handbrake_active && vk == cfg.handbrake_vk)
                 // Horn / radio keys do that, not their on-foot action, at the wheel.
                 && !(in_vehicle
@@ -3399,10 +3239,8 @@ fn apply_driving_overrides(
                 *buttons |= RIGHT_SHOULDER;
             }
         }
-        // Lean only with the gameplay camera; in a non-gameplay one the move keys
-        // keep the left stick (menu up / down) and Shift / Ctrl their bindings.
-        *left_y = on(0x10) - on(0x11);
     }
+    *left_y = on(0x10) - on(0x11);
 }
 
 /// The game's stick dead zone, cleared radially for the puzzle drag (as the
@@ -3420,90 +3258,6 @@ static DRAG_RANGE_BITS: AtomicU32 = AtomicU32::new(0);
 /// instead of turning the camera, like the classic PC "mouse control for flying".
 static FLIGHT_MOUSE: AtomicBool = AtomicBool::new(false);
 
-/// `wheel_phone_back` (on by default; no environment variable): at the wheel,
-/// after the phone key (D-pad Up), a lean key that is also bound to B (Classic
-/// PC: Ctrl) sends B, the phone's back / put-away prompt, instead of leaning (#4559).
-static WHEEL_PHONE_BACK: AtomicBool = AtomicBool::new(true);
-
-/// How long after the last phone input (D-pad, A or B) the phone counts as open
-/// at the wheel. Past it a lean key leans again, as before.
-const WHEEL_PHONE_IDLE: std::time::Duration = std::time::Duration::from_secs(8);
-
-/// Whether the phone is likely open at the wheel. Nothing in the title is
-/// read: the phone key (D-pad Up) pressed at the wheel opens it, phone input
-/// (D-pad, A, B) keeps it open, and [`WHEEL_PHONE_IDLE`] without any, or leaving
-/// the wheel, closes it.
-#[derive(Clone, Copy, Debug, Default)]
-struct WheelPhone {
-    up_was_held: bool,
-    last_input: Option<Instant>,
-}
-
-impl WheelPhone {
-    fn step(&mut self, now: Instant, at_wheel: bool, up_held: bool, phone_input: bool) -> bool {
-        if !at_wheel {
-            *self = Self::default();
-            return false;
-        }
-        if up_held && !self.up_was_held {
-            self.last_input = Some(now);
-        }
-        self.up_was_held = up_held;
-        match self.last_input {
-            Some(t) if now.duration_since(t) < WHEEL_PHONE_IDLE => {
-                if phone_input {
-                    self.last_input = Some(now);
-                }
-                true
-            }
-            _ => {
-                self.last_input = None;
-                false
-            }
-        }
-    }
-}
-
-static WHEEL_PHONE: Mutex<WheelPhone> = Mutex::new(WheelPhone { up_was_held: false, last_input: None });
-
-/// At the wheel the lean keys (Shift / Ctrl) only lean (`eval_buttons`), so the
-/// phone's B prompt, shown as Ctrl in Classic PC, did nothing (#4559). While
-/// the phone is open (`phone_open`), a held lean key bound to B presses B and
-/// no longer leans.
-fn apply_wheel_phone_back(cfg: &Bindings, keys: &[KeyState], phone_open: bool, buttons: &mut u32, left_y: &mut f32) {
-    if !phone_open {
-        return;
-    }
-    let is_b = |side: u8| cfg.buttons.iter().any(|&(vk, bit)| bit == B && is_lean_key(vk) && lean_side(vk) == side);
-    let (shift_b, ctrl_b) = (is_b(0x10), is_b(0x11));
-    let (shift, ctrl) = (key_held(keys, 0x10), key_held(keys, 0x11));
-    if (shift_b && shift) || (ctrl_b && ctrl) {
-        *buttons |= B;
-    }
-    // Shift leans forward, Ctrl back (`apply_driving_overrides`), unless it is B now.
-    let lean = |held: bool, is_b: bool| if held && !is_b { 1.0 } else { 0.0 };
-    *left_y = lean(shift, shift_b) - lean(ctrl, ctrl_b);
-}
-
-/// The generic key (Shift 0x10 / Ctrl 0x11) of a lean key, either side.
-fn lean_side(vk: u8) -> u8 {
-    match vk {
-        0x10 | 0xA0 | 0xA1 => 0x10,
-        _ => 0x11,
-    }
-}
-
-/// The phone inputs that keep [`WheelPhone`] open: keys bound to the D-pad,
-/// A or B, not counting the handbrake (A) or radio (D-pad Left) keys.
-fn phone_input_held(cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
-    cfg.buttons.iter().any(|&(vk, bit)| {
-        bit & (UP | DOWN | LEFT | RIGHT | A | B) != 0
-            && vk != cfg.handbrake_vk
-            && !cfg.radio_vks.contains(&vk)
-            && bound_vk_held(keys, mb, vk)
-    })
-}
-
 /// Where the puzzle drag has put each stick (raw, before the dead-zone clear),
 /// and whether the right drag is the one pressed last.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -3514,100 +3268,6 @@ struct DragSticks {
 }
 
 static DRAG: Mutex<DragSticks> = Mutex::new(DragSticks { left: None, right: None, right_newest: false });
-
-/// Local: while the weapon / item wheel is open, the mouse moves a pointer from the
-/// wheel's centre instead of a speed-driven stick, so the highlighted slot follows
-/// where the mouse went and stays when it stops (as a held pad stick does); releasing
-/// the wheel key picks it. `None` while the wheel is closed. `LARP_WHEEL_CURSOR=0`
-/// keeps the old speed stick.
-static WHEEL_CURSOR: Mutex<Option<(f32, f32)>> = Mutex::new(None);
-
-/// Mouse counts (at `sensitivity = 1.0`) from the wheel's centre to its rim.
-const WHEEL_CURSOR_COUNTS: f32 = 220.0;
-/// Inside this share of the rim the pointer selects nothing new (the stick stays centred).
-const WHEEL_CURSOR_DEADZONE: f32 = 0.35;
-
-/// How the mouse works the weapon / item wheel (`LARP_WHEEL_MODE`): `scroll` (the
-/// default: the mouse moves a pointer from the centre to pick a slot, the scroll wheel
-/// cycles the options inside it as the left / right buttons do there, left click
-/// picks), `pointer` (the pointer alone; the buttons and scroll as outside the wheel) or
-/// `stick` (the mouse is a speed-driven stick, as before; also `LARP_WHEEL_CURSOR=0`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum WheelMode {
-    Scroll,
-    Pointer,
-    Stick,
-}
-
-fn wheel_mode() -> WheelMode {
-    static MODE: std::sync::OnceLock<WheelMode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        if std::env::var("LARP_WHEEL_CURSOR").is_ok_and(|v| v.trim() == "0") {
-            return WheelMode::Stick;
-        }
-        match std::env::var("LARP_WHEEL_MODE").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-            Ok("pointer") => WheelMode::Pointer,
-            Ok("stick") => WheelMode::Stick,
-            _ => WheelMode::Scroll,
-        }
-    })
-}
-
-/// Which trigger a wheel notch presses in the wheel: `Some(true)` the right trigger (what
-/// the left button presses there), `Some(false)` the left; up is the left button's unless
-/// `wheel_invert`.
-fn wheel_scroll_trigger(notch: i32, invert: bool) -> Option<bool> {
-    if notch == 0 {
-        return None;
-    }
-    Some((notch > 0) != invert)
-}
-
-/// Left click picks in the wheel: a click while the wheel key is held lets go of the
-/// wheel's button (LB) for the title, which picks the highlighted slot as when the
-/// key is released, until the key really is released. `(picked, left_was_down)`.
-static WHEEL_PICK: Mutex<(bool, bool)> = Mutex::new((false, false));
-
-/// Local: F11 toggles soft triggers: a mouse button's on/off eases the
-/// trigger in and out over `SOFT_TRIGGER_SECS` instead of snapping, so a
-/// hold-then-ease-off prompt (the gym bench's lower) can be met by letting go.
-static SOFT_TRIGGERS: AtomicBool = AtomicBool::new(false);
-const SOFT_TRIGGER_SECS: f32 = 0.5;
-static SOFT_TRIGGER_STATE: Mutex<(Option<Instant>, f32, f32)> = Mutex::new((None, 0.0, 0.0));
-
-/// Moves `cur` toward `target` by at most `dt / SOFT_TRIGGER_SECS`.
-fn soft_trigger_step(cur: f32, target: f32, dt: f32) -> f32 {
-    let step = (dt / SOFT_TRIGGER_SECS).max(0.0);
-    if target > cur { (cur + step).min(target) } else { (cur - step).max(target) }
-}
-
-/// One poll of [`WHEEL_PICK`]: true while LB is to be held back.
-fn wheel_pick_step(state: &mut (bool, bool), wheel_open: bool, left: bool, lb_held: bool) -> bool {
-    if !lb_held {
-        state.0 = false;
-    } else if wheel_open && left && !state.1 {
-        state.0 = true;
-    }
-    state.1 = left;
-    state.0
-}
-
-/// One poll of the wheel pointer: `pos` moved by the mouse counts and held inside the
-/// rim (so turning back swings straight across instead of winding down a long way out),
-/// and the stick it gives: centred inside the deadzone, else full deflection toward it.
-fn wheel_cursor_step(pos: (f32, f32), dx: f32, dy: f32, sens: f32, invert_y: bool) -> ((f32, f32), (f32, f32)) {
-    let scale = sens.max(0.05) / WHEEL_CURSOR_COUNTS;
-    let y_sign = if invert_y { 1.0 } else { -1.0 };
-    let (mut x, mut y) = (pos.0 + dx * scale, pos.1 + dy * y_sign * scale);
-    let len = x.hypot(y);
-    if len > 1.0 {
-        x /= len;
-        y /= len;
-    }
-    let len = len.min(1.0);
-    let stick = if len < WHEEL_CURSOR_DEADZONE { (0.0, 0.0) } else { (x / len, y / len) };
-    ((x, y), stick)
-}
 
 /// The stick's place after `dx`, `dy` mouse counts: `range` counts make a
 /// full stick, mouse up is stick up (unless `invert_y`), and it stays inside
@@ -3867,9 +3527,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
 
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
-    if !driving {
-        WHEEL_PHONE.lock().unwrap_or_else(|e| e.into_inner()).step(Instant::now(), false, false, false);
-    }
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
@@ -3877,23 +3534,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
 
     let wheel = wheel_press();
-    let scroll_wheel = wheel_open && !rs_mouse_held && wheel_mode() == WheelMode::Scroll;
-    if scroll_wheel {
-        // In the wheel the scroll cycles a slot's options (below, as the triggers).
-    } else {
-        buttons |= wheel_scroll_buttons(wheel, wheel_open, WHEEL_RADIAL_PANELS.load(Ordering::Relaxed));
-    }
-    // Local: left click picks in the wheel (scroll mode).
-    let wheel_picked = wheel_mode() == WheelMode::Scroll
-        && wheel_pick_step(
-            &mut WHEEL_PICK.lock().unwrap_or_else(|e| e.into_inner()),
-            wheel_open,
-            mb & MB_LEFT != 0,
-            buttons & LEFT_SHOULDER != 0,
-        );
-    if wheel_picked {
-        buttons &= !LEFT_SHOULDER;
-    }
+    buttons |= wheel_scroll_buttons(wheel, wheel_open, WHEEL_RADIAL_PANELS.load(Ordering::Relaxed));
 
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
     // mouse buttons; the hard LMB/RMB claims only stand while that trigger
@@ -3903,18 +3544,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
     let mut right_trigger =
         trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
-    if (scroll_wheel || wheel_picked) && mb & MB_LEFT != 0 {
-        right_trigger = 0.0;
-    }
-    // Local: in the wheel, a notch up is the left button's press there (its right
-    // trigger: the option to the left), a notch down the right button's (left trigger).
-    if scroll_wheel {
-        match wheel_scroll_trigger(wheel, wheel_invert()) {
-            Some(true) => right_trigger = 1.0,
-            Some(false) => left_trigger = 1.0,
-            None => {}
-        }
-    }
     let mut left_y = held_f32(keys, mb, &cfg.move_up) - held_f32(keys, mb, &cfg.move_down);
     let mut left_x = held_f32(keys, mb, &cfg.move_right) - held_f32(keys, mb, &cfg.move_left);
     if driving {
@@ -3929,17 +3558,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut right_trigger,
             &mut left_y,
         );
-        let up_held = cfg
-            .buttons
-            .iter()
-            .any(|&(vk, bit)| bit == UP && bound_vk_held(keys, mb, vk));
-        let phone_open = WHEEL_PHONE_BACK.load(Ordering::Relaxed)
-            && !cinematic
-            && WHEEL_PHONE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .step(Instant::now(), true, up_held, phone_input_held(&cfg, keys, mb));
-        apply_wheel_phone_back(&cfg, keys, phone_open, &mut buttons, &mut left_y);
     } else if flying {
         apply_flight_overrides(
             &cfg,
@@ -3973,75 +3591,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     if map.right_trigger {
         right_trigger = 1.0;
     }
-    {
-        let mut st = SOFT_TRIGGER_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        // Cap the step so a long gap between polls does not jump.
-        let dt = st.0.map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.1));
-        st.0 = Some(now);
-        if SOFT_TRIGGERS.load(Ordering::Relaxed) && !scroll_wheel && !map_open {
-            st.1 = soft_trigger_step(st.1, left_trigger, dt);
-            st.2 = soft_trigger_step(st.2, right_trigger, dt);
-            left_trigger = st.1;
-            right_trigger = st.2;
-        } else {
-            st.1 = left_trigger;
-            st.2 = right_trigger;
-        }
-    }
-
-    // Local: `ui_accept` keys press A (select) instead of their own binding
-    // while a menu-like screen is up: the map, a pause / front end / shop
-    // screen, a `ui_hud` component, or no gameplay camera asked for lately.
-    let ui_screen = !driving
-        && !flying
-        && (map_open
-            || crate::mousehook::ui_screen_active(&cfg.ui_hud_hashes)
-            || (direct_active && !wheel_open && !mouse_on_pad && !crate::mousehook::camera_live()));
-    // Local: the arrow tabs (`ui_lb` / `ui_rb`) only on menu screens proper,
-    // not on the `ui_hud` extras such as the phone, whose home screen moves
-    // by the d-pad (the arrows).
-    let tab_screen = ui_screen
-        && (map_open
-            || crate::mousehook::ui_screen_active(&[])
-            || (direct_active && !wheel_open && !mouse_on_pad && !crate::mousehook::camera_live()));
-    // Local: as in the title's own menus, the arrows switch tabs on a menu's
-    // tab bar, and move the d-pad (change a value) once A has gone into a
-    // tab's list; B (back) or leaving the menu screen returns them to tabs.
-    if !tab_screen {
-        MENU_IN_LIST.store(false, Ordering::Relaxed);
-    }
-    let in_list = MENU_IN_LIST.load(Ordering::Relaxed);
-    if ui_screen {
-        buttons = ui_remap(&cfg, keys, mb, buttons, tab_screen && !in_list);
-        // Local: on the map, `ui_left` / `ui_right` keys (A / D) only press the
-        // d-pad, not also pan the map with the left stick.
-        if map_open
-            && tab_screen
-            && !in_list
-            && (any_bound_vk_held(keys, mb, &cfg.ui_left_vks) || any_bound_vk_held(keys, mb, &cfg.ui_right_vks))
-        {
-            left_x = 0.0;
-        }
-    }
-    let was = MENU_PREV_BUTTONS.swap(buttons, Ordering::Relaxed);
-    if tab_screen {
-        let pressed = buttons & !was;
-        if pressed & B != 0 {
-            MENU_IN_LIST.store(false, Ordering::Relaxed);
-        } else if pressed & A != 0 {
-            MENU_IN_LIST.store(true, Ordering::Relaxed);
-        }
-    }
-    // Local: L3 + R3 together (the senses, Ctrl + C) need both in nearly the
-    // same frame. On foot, a first stick click waits up to STICK_CHORD_MS for
-    // the other so both reach the title at once; alone, it goes out late.
-    if !driving && !flying && !ui_screen {
-        buttons = stick_chord(buttons);
-    } else {
-        STICK_CHORD.store(0, Ordering::Relaxed);
-    }
-    hud_log(ui_screen);
 
     // Weapon-aware extras (off unless asked): unarmed LMB melee, and the
     // aiming sensitivity. The weapon is read only when one of them is on.
@@ -4079,17 +3628,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
         // On the map with `LARP_MAP_MOUSE=wheel` the mouse moves nothing.
         (0.0, 0.0)
-    } else if wheel_open && !rs_mouse_held && matches!(wheel_mode(), WheelMode::Pointer | WheelMode::Scroll) {
-        let mut c = WHEEL_CURSOR.lock().unwrap_or_else(|e| e.into_inner());
-        let (pos, stick) = wheel_cursor_step(c.unwrap_or((0.0, 0.0)), dx, dy, sens, invert_y);
-        *c = Some(pos);
-        stick
     } else {
         smooth_mouse_stick(dx, dy, sens, invert_y)
     };
-    if !wheel_open {
-        *WHEEL_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
 
     // Keyboard fallback for right stick (I/J/K/L by default), normalized to a
     // unit circle so diagonal minigame sweeps do not exceed full stick deflection.
@@ -4189,66 +3730,6 @@ pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn soft_trigger_eases_over_half_a_second() {
-        let mut v = 1.0;
-        for _ in 0..5 {
-            v = soft_trigger_step(v, 0.0, 0.05);
-        }
-        assert!((v - 0.5).abs() < 1e-5);
-        for _ in 0..10 {
-            v = soft_trigger_step(v, 0.0, 0.05);
-        }
-        assert_eq!(v, 0.0);
-        assert!((soft_trigger_step(0.0, 1.0, 0.1) - 0.2).abs() < 1e-6);
-        assert_eq!(soft_trigger_step(0.9, 1.0, 0.1), 1.0);
-    }
-
-    #[test]
-        fn wheel_scroll_presses_the_buttons_triggers_one_a_notch() {
-        assert_eq!(super::wheel_scroll_trigger(120, false), Some(true), "up: left button's (RT)");
-        assert_eq!(super::wheel_scroll_trigger(-120, false), Some(false), "down: right button's (LT)");
-        assert_eq!(super::wheel_scroll_trigger(120, true), Some(false));
-        assert_eq!(super::wheel_scroll_trigger(0, false), None);
-    }
-
-    #[test]
-    fn wheel_left_click_lets_go_of_lb_until_the_key_is_released() {
-        let mut st = (false, false);
-        assert!(!super::wheel_pick_step(&mut st, true, false, true));
-        assert!(super::wheel_pick_step(&mut st, true, true, true), "click picks");
-        assert!(super::wheel_pick_step(&mut st, false, true, true), "wheel closed, key still held: LB stays let go");
-        assert!(super::wheel_pick_step(&mut st, false, false, true));
-        assert!(!super::wheel_pick_step(&mut st, false, false, false), "key released: reset");
-        // A click already held when the wheel opens does not pick.
-        let mut st = (false, true);
-        assert!(!super::wheel_pick_step(&mut st, true, true, true));
-    }
-
-    #[test]
-    fn wheel_cursor_holds_its_slot_when_the_mouse_stops() {
-        // 150 counts right at sensitivity 1: past the deadzone, full stick right.
-        let (pos, stick) = super::wheel_cursor_step((0.0, 0.0), 150.0, 0.0, 1.0, false);
-        assert_eq!(stick, (1.0, 0.0));
-        // No motion: the same slot, not a stick snapping back to the centre.
-        let (_, still) = super::wheel_cursor_step(pos, 0.0, 0.0, 1.0, false);
-        assert_eq!(still, (1.0, 0.0));
-    }
-
-    #[test]
-    fn wheel_cursor_small_moves_stay_centred_and_the_rim_bounds_it() {
-        let (_, stick) = super::wheel_cursor_step((0.0, 0.0), 30.0, 0.0, 1.0, false);
-        assert_eq!(stick, (0.0, 0.0));
-        // Far past the rim, then back left: it swings across at once, not after winding back.
-        let (pos, _) = super::wheel_cursor_step((0.0, 0.0), 5000.0, 0.0, 1.0, false);
-        assert!((pos.0 - 1.0).abs() < 1e-6);
-        let (_, stick) = super::wheel_cursor_step(pos, -440.0, 0.0, 1.0, false);
-        assert_eq!(stick, (-1.0, 0.0));
-        // Mouse up is stick up (positive y) unless inverted.
-        let (_, up) = super::wheel_cursor_step((0.0, 0.0), 0.0, -200.0, 1.0, false);
-        assert!(up.1 > 0.99);
-    }
-
     use super::*;
 
     #[test]
@@ -4570,76 +4051,6 @@ mod tests {
         assert_eq!(eval_buttons(&b, &tab_q, 0, false, false, false), LEFT_SHOULDER | RIGHT_SHOULDER);
         // Tab + H at the wheel: H has no on-foot action, so no headlights (X) either.
         assert_eq!(eval_buttons(&b, &[ks(0x09), ks(b'H')], 0, true, false, false), LEFT_SHOULDER);
-    }
-
-    /// #3227 / #3449: in a non-gameplay vehicle camera (Cinematic Camera, shop
-    /// menus) Classic PC Ctrl is B, Shift is L3, and the left stick is left alone.
-    /// From #3247 by guhttps.
-    #[test]
-    fn lean_keys_keep_their_bindings_in_non_gameplay_vehicle_cameras() {
-        let b = build_bindings(&preset_entries(Profile::Classic));
-        for vk in [0xA2u8, 0xA3] {
-            let mut buttons = eval_buttons(&b, &[ks(vk)], 0, true, true, false);
-            assert_eq!(buttons, B);
-            let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.25);
-            apply_driving_overrides(&b, &[ks(vk)], 0, false, true, &mut buttons, &mut lt, &mut rt, &mut ly);
-            assert_eq!(ly, 0.25, "no lean in a non-gameplay camera");
-            // With the gameplay camera Ctrl still only leans.
-            let mut buttons = eval_buttons(&b, &[ks(vk)], 0, true, false, false);
-            assert_eq!(buttons, 0);
-            apply_driving_overrides(&b, &[ks(vk)], 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
-            assert_eq!(ly, -1.0);
-        }
-        assert_eq!(eval_buttons(&b, &[ks(0xA0)], 0, true, true, false), LEFT_STICK);
-    }
-
-    /// #4559: the phone's back / put-away prompt is B, Ctrl in Classic PC,
-    /// but at the wheel Ctrl only leaned.
-    #[test]
-    fn wheel_phone_ctrl_presses_b_only_while_the_phone_is_open() {
-        let b = build_bindings(&preset_entries(Profile::Classic));
-        let ctrl = [ks(0xA2)];
-        let run = |open: bool, keys: &[KeyState]| {
-            let mut buttons = eval_buttons(&b, keys, 0, true, false, false);
-            let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
-            apply_driving_overrides(&b, keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
-            apply_wheel_phone_back(&b, keys, open, &mut buttons, &mut ly);
-            (buttons, ly)
-        };
-        // Phone closed: Ctrl leans back, as before.
-        assert_eq!(run(false, &ctrl), (0, -1.0));
-        // Phone open: Ctrl is B and does not lean; Shift still leans forward.
-        assert_eq!(run(true, &ctrl), (B, 0.0));
-        assert_eq!(run(true, &[ks(0xA0)]), (0, 1.0));
-        assert_eq!(run(true, &[ks(0xA0), ks(0xA3)]), (B, 1.0));
-        // Modern PC: B is R and Ctrl is L3, so Ctrl keeps leaning.
-        let m = build_bindings(&HashMap::new());
-        let (mut buttons, mut ly) = (0u32, -1.0f32);
-        apply_wheel_phone_back(&m, &ctrl, true, &mut buttons, &mut ly);
-        assert_eq!((buttons, ly), (0, -1.0));
-    }
-
-    #[test]
-    fn wheel_phone_opens_on_the_phone_key_and_closes_when_idle_or_off_the_wheel() {
-        let t0 = Instant::now();
-        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
-        let mut p = WheelPhone::default();
-        assert!(!p.step(at(0), true, false, false), "closed until the phone key");
-        assert!(p.step(at(10), true, true, false), "D-pad Up opens it");
-        assert!(p.step(at(20), true, true, false), "held, still open");
-        assert!(p.step(at(7_000), true, false, true), "phone input keeps it open");
-        assert!(p.step(at(14_000), true, false, false), "8 s after the last input");
-        assert!(!p.step(at(15_100), true, false, false), "idle 8 s: closed");
-        assert!(!p.step(at(15_200), true, false, true), "other input does not reopen it");
-        assert!(p.step(at(15_300), true, true, false), "a new press does");
-        assert!(!p.step(at(15_400), false, false, false), "leaving the wheel closes it");
-        let b = build_bindings(&preset_entries(Profile::Classic));
-        // The handbrake (Space, A) and radio (Q, D-pad Left) keys are not phone input.
-        assert!(!phone_input_held(&b, &[ks(0x20)], 0));
-        assert!(!phone_input_held(&b, &[ks(b'Q')], 0));
-        assert!(phone_input_held(&b, &[ks(0x26)], 0));
-        assert!(phone_input_held(&b, &[ks(0x0D)], 0));
-        assert!(phone_input_held(&b, &[ks(0x08)], 0));
     }
 
     /// W / S drive only with keyboard_driving on (#2278); their help says so.
@@ -4965,61 +4376,7 @@ mod tests {
             left_drag_vks: Vec::new(),
             right_drag_vks: Vec::new(),
             flight: FlightBinds::default(),
-            ui_accept_vks: Vec::new(),
-            ui_lb_vks: Vec::new(),
-            ui_rb_vks: Vec::new(),
-            ui_left_vks: Vec::new(),
-            ui_right_vks: Vec::new(),
-            ui_hud_hashes: Vec::new(),
         }
-    }
-
-    #[test]
-    fn ui_remap_turns_space_into_a_and_the_arrows_into_the_shoulders() {
-        let mut cfg = default_bindings();
-        cfg.ui_accept_vks = vec![0x20];
-        cfg.ui_lb_vks = vec![0x25];
-        cfg.ui_rb_vks = vec![0x27];
-        cfg.buttons.extend([(0x25, LEFT), (0x26, UP)]);
-        let on_menu = |held: &[KeyState]| {
-            let raw = eval_buttons(&cfg, held, 0, false, false, false);
-            ui_remap(&cfg, held, 0, raw, true)
-        };
-        // On the phone (no tabs): Space still selects, the arrows stay the d-pad.
-        let on_phone = |held: &[KeyState]| {
-            let raw = eval_buttons(&cfg, held, 0, false, false, false);
-            ui_remap(&cfg, held, 0, raw, false)
-        };
-        assert_eq!(on_phone(&[ks(0x25)]), LEFT);
-        assert_eq!(on_phone(&[ks(0x27)]), RIGHT);
-        assert_eq!(on_phone(&[ks(0x20)]), A);
-        // In play (no remap) the arrows are the d-pad and Space is X.
-        assert_eq!(eval_buttons(&cfg, &[ks(0x25)], 0, false, false, false), LEFT);
-        assert_eq!(eval_buttons(&cfg, &[ks(0x27)], 0, false, false, false), RIGHT);
-        assert_eq!(eval_buttons(&cfg, &[ks(0x20)], 0, false, false, false), X);
-        // On a menu-like screen they are LB / RB / A, without the d-pad or X.
-        assert_eq!(on_menu(&[ks(0x25)]), LEFT_SHOULDER);
-        assert_eq!(on_menu(&[ks(0x27)]), RIGHT_SHOULDER);
-        assert_eq!(on_menu(&[ks(0x20)]), A);
-        // Tab / Q still press LB / RB there, and the other arrows stay the d-pad.
-        assert_eq!(on_menu(&[ks(0x09)]), LEFT_SHOULDER);
-        assert_eq!(on_menu(&[ks(b'Q')]), RIGHT_SHOULDER);
-        assert_eq!(on_menu(&[ks(0x26)]), UP);
-        // Holding Left with another d-pad key keeps that key's d-pad bit.
-        assert_eq!(on_menu(&[ks(0x25), ks(0x26)]), LEFT_SHOULDER | UP);
-        // Not configured: nothing changes.
-        let plain = default_bindings();
-        assert_eq!(ui_remap(&plain, &[ks(0x25)], 0, LEFT, true), LEFT);
-    }
-
-    #[test]
-    fn a_prompts_name_shift_before_the_menu_only_space() {
-        use larp_core::pad::PadControl as C;
-        let mut cfg = default_bindings();
-        cfg.ui_accept_vks = vec![0x20];
-        let a = keys_of(&bound_keys_of(&cfg), C::A);
-        assert_eq!(a.first(), Some(&0x10), "A prompts must name Shift first: {a:?}");
-        assert!(a.contains(&0x20));
     }
 
     fn keys_of(

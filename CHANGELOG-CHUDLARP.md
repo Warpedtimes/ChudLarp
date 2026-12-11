@@ -12,7 +12,7 @@ Versions are `MAJOR.MINOR.PATCH` (see CHUDLARP.md §1). Benchmarks use base fps 
 - Added #5655: texture views are made before their readers (ends Xid 109 hangs on NVIDIA).
 - Added opt-in #5708 `LARP_DRIVER_CACHE_QUIET=1`: trims NVIDIA's shader-cache working set. Helps with low-memory stops on 16–32 GB PCs.
 - From VODKA v0.5.4: DLSS-G's out-of-VRAM warning on 8 GB cards is no longer treated as an error.
-- Keyboard: in menus and on the map, A / D press D-pad Left / Right (pick Jason / Lucia), while the arrows still switch tabs. On the map, A / D no longer pan. Settings `ui_left` / `ui_right`.
+- Control changes removed: input is upstream larpcity's again (plus two pending upstream fixes: Tab + Q item-wheel panels at the wheel, uncapped map / pause fps). The custom controls.ini, menu keys (Space / arrows), weapon-wheel mouse modes and F11 soft triggers are gone; use docs/controls.example.ini.
 - Day save (RTX 4060, settings below): 35.2 fps, 1% low 25.4. This is a different scene from the city runs above, so the numbers don't compare directly.
 
 ## v1.1.0 — 2026-12-11

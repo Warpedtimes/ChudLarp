@@ -535,53 +535,6 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
-/// Whether a menu-like screen is up (local: `ui_accept`): the front end, a
-/// pause, the pause or shop menu, or one of the `extra` HUD components shown.
-pub fn ui_screen_active(extra: &[u32]) -> bool {
-    let base = BASE.load(Ordering::Acquire);
-    if base == 0 {
-        return false;
-    }
-    // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
-    unsafe {
-        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
-            || *((base + USER_PAUSE) as *const u8) != 0
-            || *((base + MENU_PAUSE) as *const u8) != 0
-            || *((base + SYS_PAUSE) as *const u8) != 0
-        {
-            return true;
-        }
-        if let Some((entries, count)) = hud_table(base) {
-            return hud_comp_visible(base, entries, count, HUD_PAUSE_MENU, 0)
-                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU, 0)
-                || extra.iter().any(|&h| hud_comp_visible(base, entries, count, h, 0));
-        }
-    }
-    false
-}
-
-/// The hashes of the HUD components shown now, sorted (local diagnostics:
-/// `LARP_HUD_LOG=1` logs when this set changes, to find a screen's hash).
-pub fn visible_hud_hashes() -> Vec<u32> {
-    let base = BASE.load(Ordering::Acquire);
-    if base == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    // SAFETY: as in `is_radial_wheel_active`; each entry lies in the checked table.
-    unsafe {
-        if let Some((entries, count)) = hud_table(base) {
-            for i in 0..count {
-                let hash = ((entries + (i * 16) as u64) as *const u32).read_unaligned();
-                if hud_comp_visible(base, entries, count, hash, 0) {
-                    out.push(hash);
-                }
-            }
-        }
-    }
-    out
-}
-
 /// Places the look hook when `LARP_MOUSE_CAMERA=direct` and the image is
 /// build 1.0.2.1 (its hook's prologue matches).
 ///

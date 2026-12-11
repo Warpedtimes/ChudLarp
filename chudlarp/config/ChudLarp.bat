@@ -2,7 +2,7 @@
 rem ChudLarp v2.0.0 launcher template (keyboard + mouse, frame generation 2x).
 rem Put this .bat in the GTA VI folder (the one with game\game_scarlett_master.exe).
 rem Edit LR below: the folder holding bin-chudlarp-2.0.0 (larp.exe + dlss + streamline + shader-replace),
-rem the shader cache, data (saves/settings) and controls.ini.
+rem the shader cache, data (saves/settings) and controls.ini (copy docs/controls.example.ini, or leave it out for the defaults).
 rem Usage: "ChudLarp.bat"        -> frame generation 2x
 rem        "ChudLarp.bat" nofg   -> frame generation off (lowest input lag)
 rem Every switch below was benchmarked on a Ryzen 7 9800X3D + RTX 4060 8 GB + 32 GB, 1080p. See CHUDLARP.md.
@@ -56,8 +56,6 @@ rem 6 decompression workers instead of 12: the game already peaks near 19-20 GB 
 set "LARP_DSTORAGE_WORKERS=6"
 rem With SMT on, larp would start 12 pipeline workers; 8 keeps the loading memory spike down.
 set "LARP_PRELOAD_THREADS=8"
-rem Local diagnostics: log which HUD screens are shown (to find the phone for ui_hud in controls.ini).
-set "LARP_HUD_LOG=1"
 rem Black / flashing textures fix (larpcity issue #433, Lynat1k patch): wait for the GPU to finish each frame before presenting.
 set "LARP_PRESENT_WAIT=1"
 rem NVIDIA shader fast paths from main (#484): native FMax/FMin, med3 clamps, legacy_mul shortcut. NVIDIA-only, own shader cache.
@@ -88,7 +86,7 @@ set "LARP_SUBMIT_AHEAD=1"
 rem DLSS colour clamp (LARP_DLSS_SANITIZE) and title mask (LARP_DLSS_MASK) are on by default in this build.
 if not exist "%LR%\logs" mkdir "%LR%\logs"
 echo Starting GTA VI (ChudLarp v2.0.0, keyboard + mouse, frame generation %LARP_FRAME_GENERATION%)
-echo In game: F10 settings, F9 performance panel, F7 first person, F11 soft triggers, Alt+Enter fullscreen
+echo In game: F10 settings, F9 performance panel, F7 first person, Alt+Enter fullscreen
 pushd "%LR%"
 "%LR%\bin-chudlarp-2.0.0\larp.exe" run "%GAME%" --console series-s --stream-budget 2900 --execute 2> "%LR%\logs\play-chudlarp.log"
 set "RC=%ERRORLEVEL%"

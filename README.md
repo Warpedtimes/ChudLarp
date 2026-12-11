@@ -23,10 +23,6 @@ Measured on an RTX 4060 8 GB with a Ryzen 7 9800X3D at 1080p: DLSS 0.58 preset M
   - VODKA's 16 hand-written shaders.
   - Warp's DLSS colour clamp.
 - A fat LTO + PGO build.
-- Keyboard and mouse quality of life:
-  - Space selects in menus, the arrow keys switch tabs, and A / D press D-pad Left / Right (Jason / Lucia, map options).
-  - The weapon wheel follows the mouse; scroll picks options inside a slot.
-  - F11 soft triggers.
 
 ## Docs
 
@@ -38,7 +34,7 @@ Measured on an RTX 4060 8 GB with a Ryzen 7 9800X3D at 1080p: DLSS 0.58 preset M
   - how to build;
   - a workflow for other builders and their agents to reuse.
 - **[CHANGELOG-CHUDLARP.md](CHANGELOG-CHUDLARP.md)** has every version and its numbers.
-- **[chudlarp/](chudlarp/)** holds the launcher template, `controls.ini`, the benchmark scripts and the PGO scripts.
+- **[chudlarp/](chudlarp/)** holds the launcher template, the benchmark scripts and the PGO scripts.
 - Upstream's original README is at [docs/README-larpcity.md](docs/README-larpcity.md).
 
 ## Quick start

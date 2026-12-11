@@ -103,8 +103,7 @@ From 0.5 to 1.0.0 the city went from 31.3 to 35.5 base fps (+13%). GPU time per 
 
 - **`LARP_F16_RTZ_NATIVE`:** NVIDIA `legacyF32ToF16` for toward-zero f16, with a NaN payload fix-up. It is bit-exact on the 4060 and WARP but gave no fps gain, so it's off. Upstream PR #5343; it overlaps #3600's `LARP_FP16_FULL`.
 - **Build profile `fast`:** fat LTO, codegen-units 1, plus **PGO** trained on the city and prologue runs. The prologue's lows went 27.1 → 29.3 and p99 35.6 → 32.2. Retraining after a 100-commit merge gave another +0.5 fps and lows of 30.7.
-- **Keyboard and mouse quality of life** (`controls.ini`; see section 8): Space selects on menus; arrow keys switch tabs on menus; the phone keeps arrow-key navigation; the weapon wheel follows the mouse pointer with scroll inside a slot; F11 soft triggers; L3+R3 chord grace; Ctrl puts the phone away at the wheel.
-- **Diagnostics:** `LARP_HUD_LOG=1` logs shown HUD component hashes, which is how you find a screen's hash for `ui_hud`. `LARP_SAVE_TRACE=1` logs save call stacks (groundwork for a quicksave key).
+- **Diagnostics:** `LARP_SAVE_TRACE=1` logs save call stacks (groundwork for a quicksave key).
 
 ---
 
@@ -199,17 +198,7 @@ The fps bundle (lens flares, particle shadows, tree tessellation, small cull) ga
 
 ## 8. Keyboard and mouse (controls.ini)
 
-[`chudlarp/config/controls.ini`](chudlarp/config/controls.ini) is an RDR2-style layout. The local keys only this fork understands:
-
-- **`ui_accept = SPACE`:** Space presses A (select) on menu-like screens (map, pause, shops, the phone, anything listed in `ui_hud`) and jumps in the world.
-- **`ui_hud = 0xc44a10d7, …`:** HUD component hashes treated as menu screens. `0xc44a10d7` is the phone. Find more with `LARP_HUD_LOG=1`: open the screen, then look for "hud log: shown HUD components changed" in the log.
-- **`ui_lb = LEFT` / `ui_rb = RIGHT`:** the arrow keys switch tabs on a menu's tab bar. After A goes into a list they act as the d-pad (to change values); B goes back to tabs. On the phone the arrows stay the d-pad.
-- **Weapon wheel (`LARP_WHEEL_MODE`, default `scroll`):** hold Tab, move the mouse to pick a slot (it holds the slot when the mouse stops), scroll to cycle the options inside it, and left-click to pick. `pointer` and `stick` are the older feels.
-- **F11 soft triggers:** the mouse-button triggers ease in and out over 0.5 s, for "release slowly" prompts such as the gym bench. Toggle it off afterwards, since it delays letting go of fire and aim.
-- **L3+R3 chord** has a 150 ms grace period on foot (Ctrl+C). **Ctrl puts the phone away** at the wheel (`wheel_phone_back`).
-- Upstream added I/J/K/L right-stick keys; we set them to `none` because L is the headlights.
-
-controls.ini has no hot reload: restart the game after editing it.
+ChudLarp ships no control changes of its own: input is upstream larpcity's. Start from [`docs/controls.example.ini`](docs/controls.example.ini) and see [docs/controls-and-input.md](docs/controls-and-input.md). controls.ini has no hot reload: restart the game after editing it.
 
 ---
 
@@ -243,7 +232,6 @@ Retrain after big merges. The build prints "function control flow change detecte
 
 **Known test failures (not bugs):**
 
-- larp-hle `example_controls_ini…keyboard_driving` and `lean_keys_keep_their_bindings…` fail because of the local controls.
 - larp-shader `interp_p2_f16_clamp_and_omod…` fails because the f16 path emits a rounding op the test doesn't expect.
 
 ---
