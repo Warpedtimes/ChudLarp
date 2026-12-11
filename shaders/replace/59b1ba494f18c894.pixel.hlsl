@@ -52,7 +52,11 @@
 
 #include "view_heap_layout.hlsli"
 
-cbuffer UserData : register(b0, space0) { uint4 ud[3]; };
+cbuffer UserData : register(b0, space0) { uint4 ud_raw[4]; };
+// NVIDIA USER_ZERO (larp shader.rs): rows read at row + a dword the host sets to 0
+// (dword 15, Other(266)), so the driver cannot name the row at compile time.
+uint4 udz(uint r) { return ud_raw[r + ud_raw[3].w]; }
+
 
 ByteAddressBuffer _5 : register(t252, space1);   // the tables' lists of view slots
 ByteAddressBuffer _6 : register(t253, space1);   // per slot, the raw view's shift
@@ -124,7 +128,7 @@ void demote_cond(bool _12869)
 
 void frag_main()
 {
-    uint4 _345 = ud[2];
+    uint4 _345 = udz(2);
     uint _346 = _345.y;
     precise float _31 = 5.0f * TEXCOORD_9.x;
     uint _351 = uint(TEXCOORD_9.x);

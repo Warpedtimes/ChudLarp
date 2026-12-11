@@ -15,8 +15,12 @@
 #include "view_heap_layout.hlsli"
 cbuffer UserData : register(b0, space0)
 {
-    uint4 ud[4];
+    uint4 ud_raw[5];
 };
+// NVIDIA USER_ZERO (larp shader.rs): rows read at row + a dword the host sets to 0
+// (dword 17, Other(266)), so the driver cannot name the row at compile time.
+uint4 udz(uint r) { return ud_raw[r + ud_raw[4].y]; }
+
 
 ByteAddressBuffer t_tables : register(t252, space1);
 ByteAddressBuffer t_shifts : register(t253, space1);
@@ -878,10 +882,10 @@ void main(
     out vertices MeshVert verts[128],
     out indices  uint3    tris[128])
 {
-    uint tabA      = ud[2].x;
-    uint tabB      = ud[2].y;
-    uint tabC      = ud[2].z;
-    uint packedCmd = ud[3].y;
+    uint tabA      = udz(2).x;
+    uint tabB      = udz(2).y;
+    uint tabC      = udz(2).z;
+    uint packedCmd = udz(3).y;
 
     uint gid       = groupId.x;
     uint packShift = packedCmd >> 29;

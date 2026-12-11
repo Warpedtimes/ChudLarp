@@ -79,7 +79,11 @@
 static uint _723;
 static bool _3540;
 
-cbuffer UserData : register(b0, space0) { uint4 ud[4]; };
+cbuffer UserData : register(b0, space0) { uint4 ud_raw[5]; };
+// NVIDIA USER_ZERO (larp shader.rs): rows read at row + a dword the host sets to 0
+// (dword 17, Other(266)), so the driver cannot name the row at compile time.
+uint4 udz(uint r) { return ud_raw[r + ud_raw[4].y]; }
+
 
 ByteAddressBuffer _24 : register(t252, space1);   // the tables' lists of view slots
 ByteAddressBuffer _25 : register(t253, space1);   // per slot, the raw view's shift
@@ -157,9 +161,9 @@ void demote_cond(bool _3649)
 void frag_main()
 {
     float _67 = 1.0f / gl_FragCoord.w;
-    uint4 _74 = ud[2];
+    uint4 _74 = udz(2);
     uint _75 = _74.y;
-    uint4 _78 = ud[3];
+    uint4 _78 = udz(3);
     uint _79 = _78.z;
     uint _80 = _79 + 4u;
     uint _81 = _79 + 20u;

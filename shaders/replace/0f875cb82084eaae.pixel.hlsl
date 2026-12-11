@@ -61,7 +61,11 @@
 static uint _1986;
 static int _2200;
 
-cbuffer UserData : register(b0, space0) { uint4 ud[4]; };
+cbuffer UserData : register(b0, space0) { uint4 ud_raw[5]; };
+// NVIDIA USER_ZERO (larp shader.rs): rows read at row + a dword the host sets to 0
+// (dword 17, Other(266)), so the driver cannot name the row at compile time.
+uint4 udz(uint r) { return ud_raw[r + ud_raw[4].y]; }
+
 
 ByteAddressBuffer _8 : register(t252, space1);   // the tables' lists of view slots
 ByteAddressBuffer _9 : register(t253, space1);   // per slot, the raw view's shift
@@ -135,9 +139,9 @@ uint WaveReadFirstLane(uint _16236, bool _16237)
 void frag_main()
 {
     float _2210 = rcp(gl_FragCoord.w);
-    uint4 _2213 = ud[2];
+    uint4 _2213 = udz(2);
     uint _2214 = _2213.y;
-    uint4 _2225 = ud[3];
+    uint4 _2225 = udz(3);
     uint _2226 = _2225.z;
     uint _2227 = _2226 + 4u;
     uint _2228 = _2226 + 8u;

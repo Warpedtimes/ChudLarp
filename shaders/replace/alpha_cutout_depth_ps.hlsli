@@ -36,8 +36,12 @@ cbuffer UserData : register(b0, space0)
     // Exact 16-dword (64 B) interface from translation:
     // ud[2].x = table A (dw8, root 0/Table/0), ud[2].y = table B (dw9, root 1/Table/0),
     // ud[3].z = index offset (dw14, root 4/Constants/1).
-    uint4 ud[4];
+    uint4 ud_raw[5];
 };
+// NVIDIA USER_ZERO (larp shader.rs): rows read at row + a dword the host sets to 0
+// (dword 17, Other(266)), so the driver cannot name the row at compile time.
+uint4 udz(uint r) { return ud_raw[r + ud_raw[4].y]; }
+
 
 ByteAddressBuffer t_tables : register(t252, space1);
 ByteAddressBuffer t_shifts : register(t253, space1);
@@ -72,9 +76,9 @@ struct PSInput
 
 void main(PSInput input)
 {
-    uint tableA  = ud[2].x;
-    uint tableB  = ud[2].y;
-    uint raw_idx = ud[3].z;
+    uint tableA  = udz(2).x;
+    uint tableB  = udz(2).y;
+    uint raw_idx = udz(3).z;
 
     // A +0x740 (1856 B): bindless texture slot at byte offset raw_idx
     uint tex_word = load_raw_dword(tableA, 1856u, raw_idx);
