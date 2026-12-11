@@ -2476,6 +2476,34 @@ pub fn host_float_bits() -> u32 {
 
 #[cfg(test)]
 thread_local! {
+    static TEST_LDS_MEET_ALL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// For tests on this thread: force [`lds_meet_all_enabled`] on or off, or defer to the environment.
+#[cfg(test)]
+pub(crate) fn set_test_lds_meet_all(on: Option<bool>) -> Option<bool> {
+    TEST_LDS_MEET_ALL.replace(on)
+}
+
+/// #5531: `LARP_LDS_MEET_ALL=1` keeps every host-wave meeting of a split wave64 program,
+/// disabling the `lds_left_out` drop (unsound where its dataflow misses a cross-half
+/// dependency: RT-resolve dark-area glow on NVIDIA). Off by default. One of [`crate::SWITCHES`].
+pub fn lds_meet_all_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LDS_MEET_ALL.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("LARP_LDS_MEET_ALL").ok().is_some_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("on")
+        })
+    })
+}
+
+#[cfg(test)]
+thread_local! {
     static TEST_IEEE_MUL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_F16_RTZ_NATIVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
@@ -4158,7 +4186,8 @@ impl<'a> Lower<'a> {
                 }
             }
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].start) {
-                let left = self.lds_left.start.get(b).copied().unwrap_or(false);
+                let left = self.lds_left.start.get(b).copied().unwrap_or(false)
+                    && !lds_meet_all_enabled();
                 self.lds_counts[usize::from(left)] += 1;
                 if !left {
                     self.lds_meeting();
@@ -4183,7 +4212,8 @@ impl<'a> Lower<'a> {
             self.close_span();
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].exit) {
-                let left = self.lds_left.exit.get(b).copied().unwrap_or(false);
+                let left = self.lds_left.exit.get(b).copied().unwrap_or(false)
+                    && !lds_meet_all_enabled();
                 self.lds_counts[usize::from(left)] += 1;
                 if !left {
                     self.lds_meeting();
@@ -7942,7 +7972,7 @@ impl<'a> Lower<'a> {
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]);
         if lds_barrier {
             // (not before a read where no write lies since they met, `lds_left_out`)
-            let left = self.lds_left.reads.contains(&(b, i));
+            let left = self.lds_left.reads.contains(&(b, i)) && !lds_meet_all_enabled();
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
@@ -16763,8 +16793,18 @@ mod int_image_load_tests {
         // program as wave64, whose lanes count to 63. Without it lanes 32 to 63
         // all get 32, and glass that dithers by lane number shows bands.
         let ands = |wave64, lo, hi| dxil_ands(&emit_lane_number_ps(wave64, lo, hi));
+        // With `opt::INT_RANGE` alone the masked lane (0 to 31) needs no mask
+        // of its own as a shift amount (`m31` of the count below), so the low
+        // half has as many `and`s as wave64 (whose shift amount keeps its
+        // mask). With `opt::IDIOMS` the count of the mask is the clamped lane
+        // itself, with no shift at all: the console-lane mask is the one
+        // `and` more again.
+        let passes = super::super::shader_opt();
+        let int_range = passes & super::super::bitcode::opt::INT_RANGE != 0;
+        let idioms = passes & super::super::bitcode::opt::IDIOMS != 0;
         let (wave32, wave64) = (ands(false, true, false), ands(true, true, false));
-        assert_eq!(wave32, wave64 + 1, "`and`s, low half: wave32 {wave32}, wave64 {wave64}");
+        let low_extra = usize::from(!int_range || idioms);
+        assert_eq!(wave32, wave64 + low_extra, "`and`s, low half: wave32 {wave32}, wave64 {wave64}");
         // `v_mbcnt_hi_u32_b32 vN, -1, x` counts the lanes below from lane 32 on.
         // It takes the same lane, so in a wave32 program it is masked too (one
         // `and` more): no lane of the console's wave is past 31, and it adds
@@ -16775,7 +16815,8 @@ mod int_image_load_tests {
         // lane number is taken. Both instructions use the one masked lane: one
         // `and` more for the two of them.
         let (wave32, wave64) = (ands(false, true, true), ands(true, true, true));
-        assert_eq!(wave32, wave64 + 1, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
+        // (With `INT_RANGE`, the low half's count drops its mask as above.)
+        assert_eq!(wave32, wave64 + low_extra, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
     }
 
     /// A pixel program that interpolates a 16-bit input (attribute 0's x, at the

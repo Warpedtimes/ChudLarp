@@ -2932,6 +2932,36 @@ mod gpu {
         (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
     }
 
+    /// `opt::IDIOMS` (and `INT_RANGE`): shift-and-mask and shift-pair
+    /// extracts, folded to `Ubfe`/`Ibfe` when the pass is on, validate and
+    /// give the console's results on the hardware adapter and WARP.
+    #[test]
+    fn bitfield_extract_idioms_match_the_console_on_every_host() {
+        let (lshr, ashr, lshl, and) = (0x16, 0x18, 0x1a, 0x1b);
+        let k = |n: u16| 128 + n;
+        // v5 = v1 >> (v2 & 31); v0 = v5 & 15
+        let masked = build_valu_cs(&[vop2(lshr, 5, vgpr(2), 1), vop2(and, 0, k(15), 5)]);
+        // v5 = v1 << 8; v0 = v5 >> 20 (logical, then arithmetic)
+        let unsigned = build_valu_cs(&[vop2(lshl, 5, k(8), 1), vop2(lshr, 0, k(20), 5)]);
+        let signed = build_valu_cs(&[vop2(lshl, 5, k(8), 1), vop2(ashr, 0, k(20), 5)]);
+        let values = [0u32, 1, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF, 0x1234_5678, 0x8765_4321, 0x00F0_0F00];
+        let mut cases = Vec::new();
+        for &x in &values {
+            for s in [0u32, 1, 4, 16, 27, 28, 29, 31, 32, 33, 63] {
+                cases.push([x, s, 0, 0]);
+            }
+        }
+        run_cases(&masked, &cases, |backend, case, got| {
+            assert_eq!(got, (case[0] >> (case[1] & 31)) & 15, "{backend}: {case:x?}");
+        });
+        run_cases(&unsigned, &cases, |backend, case, got| {
+            assert_eq!(got, (case[0] << 8) >> 20, "{backend}: {case:x?}");
+        });
+        run_cases(&signed, &cases, |backend, case, got| {
+            assert_eq!(got, (((case[0] << 8) as i32) >> 20) as u32, "{backend}: {case:x?}");
+        });
+    }
+
     /// `v_cvt_f16_f32 v0, v1`, rounding to nearest even.
     const CVT_F16: u32 = vop1(0x00a, 0, vgpr(1));
 
