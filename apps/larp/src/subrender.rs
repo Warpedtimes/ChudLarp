@@ -791,7 +791,13 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    // LARP_SUBRENDER_ASYNC=1 (ChudLarp): keep the title's async compute with the added threads
+    // (the async queue object is already made longer with an event per added slot).
+    if larp_core::switch::on("LARP_SUBRENDER_ASYNC") || larp_core::switch::on("LARP_ASYNC_COMPUTE") {
+        tracing::info!("recording threads: async compute kept on (LARP_SUBRENDER_ASYNC or LARP_ASYNC_COMPUTE)");
+    } else {
+        patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    }
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
 }

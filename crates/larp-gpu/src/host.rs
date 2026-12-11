@@ -524,7 +524,9 @@ type SmallList = (
     ID3D12GraphicsCommandList,
     Vec<std::sync::Arc<crate::shadow::Shadow>>,
 );
-static SMALL_LISTS: Mutex<Vec<SmallList>> = Mutex::new(Vec::new());
+/// Direct lists, then compute ones (`LARP_ASYNC_COMPUTE=1`: the preludes
+/// and waits of submissions to the compute host queue).
+static SMALL_LISTS: [Mutex<Vec<SmallList>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::new())];
 
 /// The copy queue's lists ([`Host::copy_send`]), each with the submission
 /// it went ahead of and the lease of the allocator it was recorded from:
@@ -537,7 +539,9 @@ static COPY_LISTS: Mutex<Vec<CopyList>> = Mutex::new(Vec::new());
 /// copies it names ([`SMALL_LISTS`]).
 fn keep_small(number: u64, (lease, list): Small, held: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
     lease.closed();
-    SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list, held));
+    // SAFETY: a list of ours.
+    let compute = unsafe { list.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    SMALL_LISTS[usize::from(compute)].lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list, held));
 }
 
 /// Keeps `copy`, closed and sent ahead of submission `number` on the copy
@@ -9393,9 +9397,17 @@ impl Host {
     /// submission has finished, or a new one. [`keep_small`] keeps it once
     /// it is closed and sent.
     fn small_list(&self) -> Option<Small> {
+        self.small_list_for(false)
+    }
+
+    /// [`Host::small_list`] of a submission's own host queue: a compute
+    /// list where `compute` (host queue `crate::queues::COMPUTE` with
+    /// `LARP_ASYNC_COMPUTE=1`).
+    fn small_list_for(&self, compute: bool) -> Option<Small> {
+        let kind = if compute { crate::allocators::COMPUTE } else { crate::allocators::DIRECT };
         let finished = FINISHED.load(Ordering::Acquire);
         let (kept, mut dropped_leases, dropped_held) = {
-            let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pool = SMALL_LISTS[usize::from(compute)].lock().unwrap_or_else(|e| e.into_inner());
             Self::take_finished_small(&mut pool, finished)
         };
         if !dropped_held.is_empty() {
@@ -9403,16 +9415,14 @@ impl Host {
         }
         let Some(list) = (match kept {
             Some(list) => Some(list),
-            None => self.closed_list(crate::allocators::DIRECT),
+            None => self.closed_list(kind),
         }) else {
             if !dropped_leases.is_empty() {
                 reap_now(0, dropped_leases);
             }
             return None;
         };
-        let opened = crate::submitzones::host(|| {
-            crate::allocators::open(crate::allocators::DIRECT, &list)
-        });
+        let opened = crate::submitzones::host(|| crate::allocators::open(kind, &list));
         if !dropped_leases.is_empty() {
             reap_now(0, dropped_leases);
         }
@@ -9431,8 +9441,8 @@ impl Host {
     /// until submission `number` has finished, so that no list is sent
     /// again while it may be on the card. `None` where no list could be
     /// had, the wait not be recorded or the list not be closed.
-    fn sync_list(&self, number: u64) -> Option<ID3D12CommandList> {
-        let (lease, list) = self.small_list()?;
+    fn sync_list(&self, number: u64, compute: bool) -> Option<ID3D12CommandList> {
+        let (lease, list) = self.small_list_for(compute)?;
         crate::cardzones::layer(&list, false, "layer: title's waits for earlier work, recorded again");
         let recorded = crate::barriers::sync_on(&list).is_ok();
         // (A list not sent is not closed for the card's times: they are
@@ -9451,9 +9461,9 @@ impl Host {
     /// [`MergedPrelude`]: the open list of the stretch, opened on first use.
     /// `None` where no list could be had (the caller falls back to a list
     /// per piece of work).
-    fn merged_prelude<'a>(&self, merged: &'a mut Option<MergedPrelude>) -> Option<&'a mut MergedPrelude> {
+    fn merged_prelude<'a>(&self, merged: &'a mut Option<MergedPrelude>, compute: bool) -> Option<&'a mut MergedPrelude> {
         if merged.is_none() {
-            *merged = Some(MergedPrelude { small: self.small_list()?, fills: Vec::new() });
+            *merged = Some(MergedPrelude { small: self.small_list_for(compute)?, fills: Vec::new() });
         }
         merged.as_mut()
     }
@@ -12502,6 +12512,8 @@ impl Host {
         after: [u64; 2],
     ) -> Option<Sent> {
         let queue = if late { queue } else { crate::queues::GRAPHICS };
+        // The submission's own small lists are of its queue's type.
+        let compute_lists = queue == crate::queues::COMPUTE && crate::queues::async_compute();
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
         #[cfg(feature = "diagnostics")]
@@ -12730,7 +12742,7 @@ impl Host {
             let repeat = list.repeat();
             if repeat.again && repeat.syncs {
                 let recorded = coalesce
-                    && self.merged_prelude(&mut merged).is_some_and(|m| {
+                    && self.merged_prelude(&mut merged, compute_lists).is_some_and(|m| {
                         let list = &m.small.1;
                         crate::cardzones::layer(list, false, "layer: title's waits for earlier work, recorded again");
                         let ok = crate::barriers::sync_on(list).is_ok();
@@ -12739,7 +12751,7 @@ impl Host {
                     });
                 if recorded {
                     COALESCED[1].fetch_add(1, Ordering::Relaxed);
-                } else if let Some(sync) = self.sync_list(this_submission) {
+                } else if let Some(sync) = self.sync_list(this_submission, compute_lists) {
                     // (A list of its own: the stretch's goes first.)
                     self.flush_prelude(this_submission, &mut merged, &mut lists);
                     lists.push(Some(sync));
@@ -12748,7 +12760,7 @@ impl Host {
             if coalesce {
                 let fills = list.take_card_fills(&mut noted);
                 if !fills.is_empty() {
-                    if let Some(m) = self.merged_prelude(&mut merged) {
+                    if let Some(m) = self.merged_prelude(&mut merged, compute_lists) {
                         COALESCED[1].fetch_add(1, Ordering::Relaxed);
                         m.fills.extend(fills);
                     } else if let Some(prelude) = list.prelude_of(fills) {
@@ -14278,6 +14290,12 @@ impl HostList {
     }
 
     /// Marks this host list as title-owned so `Host::submit` may skip it when untouched.
+    /// Whether this is a compute list (`LARP_ASYNC_COMPUTE=1`), kept in an
+    /// idle pool of its own (`crate::list`).
+    pub(crate) fn is_compute(&self) -> bool {
+        self.compute
+    }
+
     pub(crate) fn mark_title(&mut self) {
         self.title = true;
     }
