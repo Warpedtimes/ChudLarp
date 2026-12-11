@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_FENCE_FLAG_NONE,
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, D3D12_FENCE_FLAG_NONE,
     ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
 };
 
@@ -49,7 +49,9 @@ pub(crate) fn make(device: &ID3D12Device) -> Option<&'static PresentQueue> {
         }
         let desc = D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+            // Normal priority: a high-priority queue owning the swap chain was
+            // refused its buffers (the device removed, access denied).
+            Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
             ..Default::default()
         };
         // SAFETY: plain object creation.
