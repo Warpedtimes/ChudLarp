@@ -64,7 +64,9 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -72,14 +74,69 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
+/// The type of host queue [`COMPUTE`] ([`async_compute`] picks it once,
+/// at the host queues' making). By default a second direct queue: it takes
+/// the host lists as they are made (direct) and every resource state the
+/// layer moves textures to, but on some cards (NVIDIA) two direct queues
+/// barely overlap. With `LARP_ASYNC_COMPUTE=1` a compute queue
+/// (`D3D12_COMMAND_LIST_TYPE_COMPUTE`): the host lists of the title's
+/// compute lists, their preludes, lists behind and the lists of ours sent
+/// with them are made of that type ([`allocator_kind`], [`compute_list`]),
+/// and nothing moves to or from a state of the graphics stages (targets,
+/// depth, pixel-shader reads) on them (`crate::barriers`'s compute
+/// sanitising, `crate::host::HostList::own_use`). The waits between the
 /// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    if async_compute() { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT }
+}
+
+/// Whether host queue [`COMPUTE`] is a real compute queue
+/// (`LARP_ASYNC_COMPUTE=1`, ported from VODKA fb9c548 / 79a6612). Never
+/// with `LARP_ONE_QUEUE=1` (the title's compute lists run on the graphics
+/// host queue) nor with `LARP_GPU_TIMING` (submissions are not sent ahead,
+/// and every list runs on the graphics host queue): a compute list cannot
+/// run on a direct queue.
+pub(crate) fn async_compute() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = larp_core::switch::on("LARP_ASYNC_COMPUTE");
+        let on = async_compute_from(asked, one(), !crate::host::late());
+        if on {
+            tracing::info!(
+                "host queues: the title's compute queues run on a D3D12 compute queue (LARP_ASYNC_COMPUTE=1)"
+            );
+        } else if asked {
+            tracing::warn!(
+                "host queues: LARP_ASYNC_COMPUTE=1 ignored (LARP_ONE_QUEUE=1 or LARP_GPU_TIMING runs compute lists on the graphics queue)"
+            );
+        }
+        on
+    })
+}
+
+/// [`async_compute`] from what was asked, `LARP_ONE_QUEUE`, and whether
+/// submissions all go to the graphics host queue (`LARP_GPU_TIMING`).
+fn async_compute_from(asked: bool, one_queue: bool, synchronous: bool) -> bool {
+    asked && !one_queue && !synchronous
+}
+
+/// The `crate::allocators` kind of a list sent to host queue [`COMPUTE`]
+/// (`compute_queue`) or to the graphics host queue: compute lists only for
+/// the compute queue with [`async_compute`], direct ones otherwise.
+pub(crate) fn allocator_kind(compute_queue: bool) -> usize {
+    kind_for(compute_queue, async_compute())
+}
+
+fn kind_for(compute_queue: bool, async_on: bool) -> usize {
+    if compute_queue && async_on { crate::allocators::COMPUTE } else { crate::allocators::DIRECT }
+}
+
+/// Whether the host lists of a title list of kind `kind`
+/// (`D3D12_COMMAND_LIST_TYPE`: 2 compute) are compute lists: those that run
+/// on host queue [`COMPUTE`] with [`async_compute`].
+pub(crate) fn compute_list(kind: u32) -> bool {
+    async_compute() && for_kind(kind) == COMPUTE
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
@@ -457,7 +514,24 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_one_queue;
+    use super::{async_compute_from, kind_for, parse_one_queue};
+
+    #[test]
+    fn async_compute_only_when_asked_with_two_queues_sent_ahead() {
+        assert!(async_compute_from(true, false, false));
+        assert!(!async_compute_from(false, false, false));
+        assert!(!async_compute_from(true, true, false));
+        assert!(!async_compute_from(true, false, true));
+    }
+
+    #[test]
+    fn compute_allocators_only_for_the_compute_queue_with_async_compute() {
+        use crate::allocators::{COMPUTE, DIRECT};
+        assert_eq!(kind_for(true, true), COMPUTE);
+        assert_eq!(kind_for(false, true), DIRECT);
+        assert_eq!(kind_for(true, false), DIRECT);
+        assert_eq!(kind_for(false, false), DIRECT);
+    }
 
     #[test]
     fn one_queue_flag_trims_environment_whitespace() {
