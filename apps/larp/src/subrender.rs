@@ -38,7 +38,8 @@
 //! Async compute is turned off by the title's own switch: each recording
 //! thread would have a second context for it, and the title has twelve
 //! track slots for all its contexts (the render thread's and five threads'
-//! two each are eleven).
+//! two each are eleven). With async compute kept on (`LARP_SUBRENDER_ASYNC`
+//! or `LARP_ASYNC_COMPUTE`) no thread is added (`TRACK_SLOTS`).
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
@@ -635,6 +636,27 @@ fn asked(most: usize) -> Option<usize> {
     }
 }
 
+/// The title's track slots (`mov word [mask], 0xFFF`, title+0x247116E):
+/// every context, graphics or async compute, takes one when it is made
+/// (title+0x5EB21B0, the bit's number into `ctx+0x12190`), and a context
+/// made when none is free gets -1, which the title then uses as an index
+/// unchecked (`[table + slot*8]` at title+0x4E6B0A4, a texture record's
+/// `[rec + slot*8 + 0x88]` at title+0x4DBCE6E: the access violations seen
+/// with async compute on and eight threads). The slot-indexed storage
+/// (a static table of twelve at title+0x75E7EC0, every texture state
+/// record, some 470 instructions reading `ctx+0x12190`) is not moved or
+/// made longer, so the slots stay twelve; the mask is a word, so sixteen
+/// at most even then.
+const TRACK_SLOTS: usize = 12;
+
+/// Whether the title's async compute is to be kept on, which leaves no
+/// track slot for an added thread: the render thread's context and the
+/// build's five threads' two (graphics and async compute) each take
+/// eleven of the twelve, and an added thread needs two more.
+fn async_kept() -> bool {
+    larp_core::switch::on("LARP_SUBRENDER_ASYNC") || larp_core::switch::on("LARP_ASYNC_COMPUTE")
+}
+
 /// Gives the title in the image at `base` the recording threads
 /// [`asked`] says, if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved
@@ -647,6 +669,14 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
     let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return };
+    if async_kept() {
+        tracing::warn!(
+            "recording threads: async compute is kept on (LARP_SUBRENDER_ASYNC or LARP_ASYNC_COMPUTE), so the title keeps its {BUILT}: \
+             every context takes one of its {TRACK_SLOTS} track slots and {threads} threads would need {}",
+            1 + 2 * threads
+        );
+        return;
+    }
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
@@ -791,13 +821,9 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    // LARP_SUBRENDER_ASYNC=1 (ChudLarp): keep the title's async compute with the added threads
-    // (the async queue object is already made longer with an event per added slot).
-    if larp_core::switch::on("LARP_SUBRENDER_ASYNC") || larp_core::switch::on("LARP_ASYNC_COMPUTE") {
-        tracing::info!("recording threads: async compute kept on (LARP_SUBRENDER_ASYNC or LARP_ASYNC_COMPUTE)");
-    } else {
-        patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
-    }
+    // Always off with added threads: their compute contexts would find no
+    // track slot (see `async_kept`, which keeps the title's five instead).
+    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
 }
