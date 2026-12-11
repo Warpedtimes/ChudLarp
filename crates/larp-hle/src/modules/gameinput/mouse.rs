@@ -607,6 +607,11 @@ struct Bindings {
     /// menu and phone tabs). None by default.
     ui_lb_vks: Vec<u8>,
     ui_rb_vks: Vec<u8>,
+    /// Local: keys that press D-pad Left / Right on a menu-like screen
+    /// (`ui_left` / `ui_right`, e.g. A / D pick Jason / Lucia while the arrows
+    /// switch tabs). None by default.
+    ui_left_vks: Vec<u8>,
+    ui_right_vks: Vec<u8>,
     /// Local: extra HUD component hashes that count as a menu-like screen (`ui_hud`, hex).
     ui_hud_hashes: Vec<u32>,
 }
@@ -1050,6 +1055,8 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         ui_accept_vks: optional_keys(&["ui_accept"]),
         ui_lb_vks: optional_keys(&["ui_lb"]),
         ui_rb_vks: optional_keys(&["ui_rb"]),
+        ui_left_vks: optional_keys(&["ui_left"]),
+        ui_right_vks: optional_keys(&["ui_right"]),
         ui_hud_hashes: parse_hud_hashes(custom),
     }
 }
@@ -3126,6 +3133,8 @@ fn ui_remap(cfg: &Bindings, keys: &[KeyState], mb: u32, mut buttons: u32, tabs: 
         (&cfg.ui_accept_vks, A, true),
         (&cfg.ui_lb_vks, LEFT_SHOULDER, tabs),
         (&cfg.ui_rb_vks, RIGHT_SHOULDER, tabs),
+        (&cfg.ui_left_vks, LEFT, tabs),
+        (&cfg.ui_right_vks, RIGHT, tabs),
     ] {
         if !on || vks.is_empty() || !any_bound_vk_held(keys, mb, vks) {
             continue;
@@ -4676,6 +4685,8 @@ mod tests {
             ui_accept_vks: Vec::new(),
             ui_lb_vks: Vec::new(),
             ui_rb_vks: Vec::new(),
+            ui_left_vks: Vec::new(),
+            ui_right_vks: Vec::new(),
             ui_hud_hashes: Vec::new(),
         }
     }
