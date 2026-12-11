@@ -614,6 +614,12 @@ struct Bindings {
     ui_rb_vks: Vec<u8>,
     /// Local: extra HUD component hashes that count as a menu-like screen (`ui_hud`, hex).
     ui_hud_hashes: Vec<u32>,
+    /// Local (smooth driving): at the wheel, toggles cruise control (`cruise_control`),
+    /// in place of the key's own binding there. None by default.
+    cruise_vks: Vec<u8>,
+    /// Local (smooth driving): at the wheel, held, caps the gas at
+    /// `throttle_limit_level` (`throttle_limit`), in place of the key's own binding there.
+    throttle_limit_vks: Vec<u8>,
 }
 
 fn parse_hud_hashes(custom: &HashMap<String, String>) -> Vec<u32> {
@@ -1054,6 +1060,8 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         ui_lb_vks: optional_keys(&["ui_lb"]),
         ui_rb_vks: optional_keys(&["ui_rb"]),
         ui_hud_hashes: parse_hud_hashes(custom),
+        cruise_vks: optional_keys(&["cruise_control", "cruise"]),
+        throttle_limit_vks: optional_keys(&["throttle_limit"]),
     }
 }
 
@@ -1256,6 +1264,29 @@ fn store() -> &'static Mutex<LiveStore> {
             .clamp(50.0, 5000.0);
         // #4559: on by default; `wheel_phone_back = 0` keeps Ctrl a lean key at the wheel.
         let wheel_phone_back = custom.get("wheel_phone_back").is_none_or(|v| on_off(v));
+        // Local smooth driving (off by default): `smooth_throttle = 1` and its timings.
+        let smooth_throttle = custom
+            .get("smooth_throttle")
+            .map(|v| on_off(v))
+            .unwrap_or_else(|| std::env::var("LARP_SMOOTH_THROTTLE").is_ok_and(|v| on_off(v.trim())));
+        let drive_f32 = |key: &str, default: f32, lo: f32, hi: f32| -> f32 {
+            custom
+                .get(key)
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+                .unwrap_or(default)
+                .clamp(lo, hi)
+        };
+        let tuning = DriveTuning {
+            rise: drive_f32("throttle_rise", 0.6, 0.05, 5.0),
+            fall: drive_f32("throttle_fall", 0.15, 0.02, 5.0),
+            brake_rise: drive_f32("brake_rise", 0.3, 0.02, 5.0),
+            curve: drive_f32("throttle_curve", 1.5, 1.0, 4.0),
+            limit: drive_f32("throttle_limit_level", 0.4, 0.05, 1.0),
+            cruise_step: drive_f32("cruise_step", 0.05, 0.01, 0.5),
+        };
+        SMOOTH_THROTTLE.store(smooth_throttle, Ordering::Relaxed);
+        *DRIVE_TUNING.lock().unwrap_or_else(|e| e.into_inner()) = tuning;
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
         WHEEL_PHONE_BACK.store(wheel_phone_back, Ordering::Relaxed);
         WHEEL_RADIAL_PANELS.store(wheel_radial_panels, Ordering::Relaxed);
@@ -3562,6 +3593,109 @@ static WHEEL_PICK: Mutex<(bool, bool)> = Mutex::new((false, false));
 /// Local: F11 toggles soft triggers: a mouse button's on/off eases the
 /// trigger in and out over `SOFT_TRIGGER_SECS` instead of snapping, so a
 /// hold-then-ease-off prompt (the gym bench's lower) can be met by letting go.
+/// Local smooth driving (`smooth_throttle`, off by default): at the wheel the
+/// gas / brake keys ease in and out like a squeezed trigger (BeamNG's smoothed
+/// key filter: own rise and fall times), a held `throttle_limit` key caps the
+/// gas (the emulators' analog limiter), and `cruise_control` holds a gas level
+/// that the mouse wheel trims and the brake or handbrake cancels (ETS2-style).
+/// Only in the driver's seat with the gameplay camera, so shooting and aiming
+/// stay instant.
+static SMOOTH_THROTTLE: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DriveTuning {
+    /// Seconds from no gas to full while the gas key is held.
+    rise: f32,
+    /// Seconds from full gas to none after it is let go.
+    fall: f32,
+    /// Seconds from no brake to full while the brake key is held.
+    brake_rise: f32,
+    /// The gas sent is the eased level to this power: gentle at first.
+    curve: f32,
+    /// The gas cap while a `throttle_limit` key is held.
+    limit: f32,
+    /// Cruise level change per mouse-wheel notch.
+    cruise_step: f32,
+}
+
+impl DriveTuning {
+    const DEFAULT: Self =
+        Self { rise: 0.6, fall: 0.15, brake_rise: 0.3, curve: 1.5, limit: 0.4, cruise_step: 0.05 };
+}
+
+static DRIVE_TUNING: Mutex<DriveTuning> = Mutex::new(DriveTuning::DEFAULT);
+
+#[derive(Debug, Default)]
+struct DriveSmooth {
+    last: Option<Instant>,
+    /// Eased gas level before the curve, 0..=1.
+    gas: f32,
+    brake: f32,
+    /// The held gas while cruise control is on.
+    cruise: Option<f32>,
+    cruise_was_down: bool,
+}
+
+static DRIVE_SMOOTH: Mutex<DriveSmooth> =
+    Mutex::new(DriveSmooth { last: None, gas: 0.0, brake: 0.0, cruise: None, cruise_was_down: false });
+
+/// What the keys ask for this poll at the wheel.
+#[derive(Clone, Copy, Debug, Default)]
+struct DriveKeys {
+    gas: f32,
+    brake: f32,
+    limit_held: bool,
+    cruise_down: bool,
+    handbrake: bool,
+    /// Mouse-wheel notches (+ up), used only while cruise control is on.
+    wheel_notches: f32,
+}
+
+/// Whether cruise control holds a gas level now.
+fn cruise_active() -> bool {
+    DRIVE_SMOOTH.lock().unwrap_or_else(|e| e.into_inner()).cruise.is_some()
+}
+
+/// Drops the smoothing and cruise state (left the wheel, or the feature is off).
+fn drive_reset(st: &mut DriveSmooth) {
+    *st = DriveSmooth::default();
+}
+
+/// One poll of smooth driving: the gas and brake to send.
+fn drive_step(st: &mut DriveSmooth, t: &DriveTuning, k: DriveKeys, dt: f32, smooth: bool) -> (f32, f32) {
+    // Cruise control: the key toggles, the brake or handbrake cancels, the wheel trims.
+    let pressed = k.cruise_down && !st.cruise_was_down;
+    st.cruise_was_down = k.cruise_down;
+    let gas_target = if k.limit_held { k.gas.min(t.limit) } else { k.gas };
+    let (gas, brake) = if smooth {
+        let up = dt / t.rise;
+        let down = dt / t.fall;
+        st.gas = if gas_target > st.gas { (st.gas + up).min(gas_target) } else { (st.gas - down).max(gas_target) };
+        let brake_up = dt / t.brake_rise;
+        st.brake = if k.brake > st.brake { (st.brake + brake_up).min(k.brake) } else { k.brake };
+        (st.gas.powf(t.curve), st.brake)
+    } else {
+        st.gas = gas_target;
+        st.brake = k.brake;
+        (gas_target, k.brake)
+    };
+    if pressed {
+        st.cruise = match st.cruise {
+            Some(_) => None,
+            None => Some(gas.max(0.15)),
+        };
+    }
+    if k.brake > 0.0 || k.handbrake {
+        st.cruise = None;
+    }
+    if let Some(level) = st.cruise.as_mut() {
+        *level = (*level + k.wheel_notches * t.cruise_step).clamp(0.05, 1.0);
+        let cap = if k.limit_held { t.limit } else { 1.0 };
+        return (gas.max(level.min(cap)), brake);
+    }
+    (gas, brake)
+}
+
 static SOFT_TRIGGERS: AtomicBool = AtomicBool::new(false);
 const SOFT_TRIGGER_SECS: f32 = 0.5;
 static SOFT_TRIGGER_STATE: Mutex<(Option<Instant>, f32, f32)> = Mutex::new((None, 0.0, 0.0));
@@ -3847,6 +3981,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // yielding to Windows Alt system chords (`Alt+Enter`, `Alt+Tab`, `Alt+F4`).
     let (rs_mouse_held, left_drag_held, right_drag_held) =
         mouse_stick_holds(&cfg, keys, mb, direct_active, captured, map_open);
+    // Smooth driving: at the wheel a `throttle_limit` key (e.g. Alt) is the gas
+    // limiter, not the right-stick mouse hold.
+    let limit_held = driving && any_bound_vk_held(keys, mb, &cfg.throttle_limit_vks);
+    let rs_mouse_held = rs_mouse_held && !limit_held;
     // The mouse is on a stick now, not the direct camera.
     let mouse_on_pad = rs_mouse_held || left_drag_held || right_drag_held || flight_mouse;
     let was_on_pad = RIGHT_STICK_MOUSE_ACTIVE.swap(mouse_on_pad, Ordering::Relaxed);
@@ -3860,6 +3998,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
     if !driving {
         WHEEL_PHONE.lock().unwrap_or_else(|e| e.into_inner()).step(Instant::now(), false, false, false);
+        drive_reset(&mut DRIVE_SMOOTH.lock().unwrap_or_else(|e| e.into_inner()));
     }
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
@@ -3869,7 +4008,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     let wheel = wheel_press();
     let scroll_wheel = wheel_open && !rs_mouse_held && wheel_mode() == WheelMode::Scroll;
-    if scroll_wheel {
+    let cruise_wheel = driving && !wheel_open && cruise_active();
+    if scroll_wheel || cruise_wheel {
         // In the wheel the scroll cycles a slot's options (below, as the triggers).
     } else {
         buttons |= wheel_scroll_buttons(wheel, wheel_open, WHEEL_RADIAL_PANELS.load(Ordering::Relaxed));
@@ -3920,6 +4060,39 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut right_trigger,
             &mut left_y,
         );
+        // Local smooth driving / cruise control / gas limiter (gameplay camera only).
+        let smooth = SMOOTH_THROTTLE.load(Ordering::Relaxed);
+        let mut st = DRIVE_SMOOTH.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let dt = st.last.map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.1));
+        st.last = Some(now);
+        if !cinematic && !wheel_open && (smooth || !cfg.cruise_vks.is_empty() || !cfg.throttle_limit_vks.is_empty()) {
+            let cruise_down = any_bound_vk_held(keys, mb, &cfg.cruise_vks);
+            // The cruise key's own binding (e.g. C, look behind) stays off at the wheel.
+            if cruise_down {
+                for &(vk, bit) in &cfg.buttons {
+                    if cfg.cruise_vks.contains(&vk) {
+                        buttons &= !bit;
+                    }
+                }
+            }
+            let tuning = *DRIVE_TUNING.lock().unwrap_or_else(|e| e.into_inner());
+            let k = DriveKeys {
+                gas: right_trigger,
+                brake: left_trigger,
+                limit_held,
+                cruise_down,
+                handbrake: buttons & A != 0,
+                wheel_notches: if cruise_wheel { wheel as f32 / 120.0 } else { 0.0 },
+            };
+            let (gas, brake) = drive_step(&mut st, &tuning, k, dt, smooth);
+            right_trigger = gas;
+            left_trigger = brake;
+        } else {
+            drive_reset(&mut st);
+            st.last = Some(now);
+        }
+        drop(st);
         let up_held = cfg
             .buttons
             .iter()
@@ -4951,6 +5124,8 @@ mod tests {
             ui_lb_vks: Vec::new(),
             ui_rb_vks: Vec::new(),
             ui_hud_hashes: Vec::new(),
+            cruise_vks: Vec::new(),
+            throttle_limit_vks: Vec::new(),
         }
     }
 
@@ -6700,5 +6875,81 @@ mod tests {
         assert_eq!(wheel_scroll_buttons(-1, false, true), RIGHT);
         assert_eq!(wheel_scroll_buttons(1, true, true), LEFT_SHOULDER);
         assert_eq!(wheel_scroll_buttons(-1, true, true), RIGHT_SHOULDER);
+    }
+}
+
+#[cfg(test)]
+mod smooth_driving_tests {
+    use super::{DriveKeys, DriveSmooth, DriveTuning, drive_step};
+
+    const T: DriveTuning = DriveTuning::DEFAULT;
+
+    fn run(st: &mut DriveSmooth, k: DriveKeys, secs: f32, smooth: bool) -> (f32, f32) {
+        let mut out = (0.0, 0.0);
+        let steps = (secs / 0.01).round() as usize;
+        for _ in 0..steps {
+            out = drive_step(st, &T, k, 0.01, smooth);
+        }
+        out
+    }
+
+    #[test]
+    fn gas_eases_in_gently_and_reaches_full() {
+        let mut st = DriveSmooth::default();
+        let held = DriveKeys { gas: 1.0, ..Default::default() };
+        let (tap, _) = run(&mut st, held, 0.1, true);
+        assert!(tap > 0.0 && tap < 0.15, "a tap gives a little gas, got {tap}");
+        let (full, _) = run(&mut st, held, 1.0, true);
+        assert!((full - 1.0).abs() < 1e-4);
+        // Let go: down to nothing within the fall time.
+        let (off, _) = run(&mut st, DriveKeys::default(), 0.2, true);
+        assert_eq!(off, 0.0);
+    }
+
+    #[test]
+    fn brake_eases_in_and_lets_go_at_once() {
+        let mut st = DriveSmooth::default();
+        let (half, b) = run(&mut st, DriveKeys { brake: 1.0, ..Default::default() }, 0.15, true);
+        assert_eq!(half, 0.0);
+        assert!(b > 0.4 && b < 0.6, "half way at half the rise, got {b}");
+        let (_, b) = run(&mut st, DriveKeys::default(), 0.01, true);
+        assert_eq!(b, 0.0);
+    }
+
+    #[test]
+    fn limiter_caps_the_gas() {
+        let mut st = DriveSmooth::default();
+        let k = DriveKeys { gas: 1.0, limit_held: true, ..Default::default() };
+        let (g, _) = run(&mut st, k, 2.0, true);
+        assert!((g - T.limit.powf(T.curve)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cruise_holds_trims_and_cancels_on_brake() {
+        let mut st = DriveSmooth::default();
+        run(&mut st, DriveKeys { gas: 1.0, ..Default::default() }, 0.45, true);
+        let (g0, _) = drive_step(&mut st, &T, DriveKeys { gas: 1.0, cruise_down: true, ..Default::default() }, 0.01, true);
+        let level = st.cruise.expect("cruise on");
+        assert!(level > 0.3 && (level - g0).abs() < 0.05);
+        // Gas let go: the level holds.
+        let (held, _) = run(&mut st, DriveKeys::default(), 1.0, true);
+        assert!((held - level).abs() < 1e-4);
+        // One wheel notch up trims it.
+        let (up, _) = drive_step(&mut st, &T, DriveKeys { wheel_notches: 1.0, ..Default::default() }, 0.01, true);
+        assert!((up - (level + T.cruise_step)).abs() < 1e-4);
+        // The brake cancels.
+        drive_step(&mut st, &T, DriveKeys { brake: 1.0, ..Default::default() }, 0.01, true);
+        assert!(st.cruise.is_none());
+    }
+
+    #[test]
+    fn cruise_key_toggles_off_and_works_without_smoothing() {
+        let mut st = DriveSmooth::default();
+        let press = DriveKeys { cruise_down: true, ..Default::default() };
+        drive_step(&mut st, &T, press, 0.01, false);
+        assert_eq!(st.cruise, Some(0.15));
+        drive_step(&mut st, &T, DriveKeys::default(), 0.01, false);
+        drive_step(&mut st, &T, press, 0.01, false);
+        assert!(st.cruise.is_none());
     }
 }
