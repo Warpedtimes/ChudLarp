@@ -2866,7 +2866,7 @@ pub(crate) fn present(
     if let Some(sent_async) = sent_async {
         // On the compute queue: the first generated picture a few ms on, so
         // what the title sends meanwhile runs beside the generation.
-        let delay = fg_async_delay().min(p.interval / (3 * (each + 1)));
+        let delay = fg_async_delay().min((p.interval / (each + 1)).saturating_sub(Duration::from_millis(2)));
         p.anchor = None;
         let _ = sent_async;
         p.waiting.push_back((now + delay, Shown::Generated(0)));
