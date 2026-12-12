@@ -1344,20 +1344,6 @@ fn store() -> &'static Mutex<LiveStore> {
         let wheel_phone_back = custom.get("wheel_phone_back").is_none_or(|v| on_off(v));
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
         WHEEL_PHONE_BACK.store(wheel_phone_back, Ordering::Relaxed);
-        // Local: smart keyboard pedals and traffic follow (`crate::smartdrive`), off by default.
-        let switch = |key: &str, env: &str| {
-            custom
-                .get(key)
-                .map(|v| on_off(v))
-                .or_else(|| std::env::var(env).ok().map(|v| on_off(v.trim())))
-                .unwrap_or(false)
-        };
-        let smart_throttle = switch("smart_throttle", "LARP_SMART_THROTTLE");
-        let traffic_follow = smart_throttle && switch("traffic_follow", "LARP_TRAFFIC_FOLLOW");
-        crate::smartdrive::set_enabled(smart_throttle, traffic_follow);
-        if smart_throttle {
-            tracing::info!(traffic_follow, "smart driving: keyboard pedals read by their timing (smart_throttle)");
-        }
         WHEEL_RADIAL_PANELS.store(wheel_radial_panels, Ordering::Relaxed);
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
@@ -3693,17 +3679,8 @@ fn apply_driving_overrides(
             *left_trigger = (*left_trigger).max(held_f32(keys, mb, &cfg.move_down));
             *right_trigger = (*right_trigger).max(held_f32(keys, mb, &cfg.move_up));
         } else {
-            let (gas, brake) = if crate::smartdrive::smart_on() {
-                // Local: smart keyboard pedals (`smart_throttle`), W / S read by their timing.
-                crate::smartdrive::pedals(
-                    held_f32(keys, mb, &cfg.move_up) > 0.5,
-                    held_f32(keys, mb, &cfg.move_down) > 0.5,
-                )
-            } else {
-                (held_f32(keys, mb, &cfg.move_up), held_f32(keys, mb, &cfg.move_down))
-            };
-            *left_trigger = on(cfg.left_trigger_vk).max(brake);
-            *right_trigger = on(cfg.right_trigger_vk).max(gas);
+            *left_trigger = on(cfg.left_trigger_vk).max(held_f32(keys, mb, &cfg.move_down));
+            *right_trigger = on(cfg.right_trigger_vk).max(held_f32(keys, mb, &cfg.move_up));
             if (mb & MB_LEFT) != 0 {
                 *buttons |= RIGHT_SHOULDER;
             }
@@ -4270,11 +4247,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         );
     }
 
-    if !driving && crate::smartdrive::smart_on() {
-        crate::smartdrive::idle();
-    }
-
-    // Analog trigger keys (F11): the triggers are the keys' levels, and the
+    // Analog trigger keys (F12): the triggers are the keys' levels, and the
     // keys that move them press no D-pad and move no stick.
     if ANALOG_TRIGGERS.load(Ordering::Relaxed) {
         buttons &= !(UP | DOWN);
