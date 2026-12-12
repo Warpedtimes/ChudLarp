@@ -86,6 +86,8 @@ rem v2.3.0: same cache as v2.0.0. Present queue + async frame generation (FG off
 set "LARP_FG_PRESENT_QUEUE=1"
 set "LARP_FG_ASYNC=1"
 set "LARP_FG_ASYNC_DELAY_MS=11"
+rem NVIDIA shader-cache trimmer (#5708): keeps the driver's mapped DXCache file from filling RAM; without it 32 GB PCs page and freeze for seconds (larpcity #3977).
+set "LARP_DRIVER_CACHE_QUIET=1"
 set "LARP_SUBMIT_AHEAD=1"
 rem DLSS colour clamp (LARP_DLSS_SANITIZE) and title mask (LARP_DLSS_MASK) are on by default in this build.
 if not exist "%LR%\logs" mkdir "%LR%\logs"
