@@ -16,7 +16,7 @@ Versions are `MAJOR.MINOR.PATCH` (see CHUDLARP.md §1). Benchmarks use base fps 
 - Fix: the hospital wheelchair shootout ("Discharged") can be shot with the mouse again. Before, keyboard driving took the wheelchair for a car: left mouse was sent as RB and only W fired. The wheel's keys now apply only while the game runs that seat's gas / brake controls (OpenTurkishLarp c2d1c05d, from larpcity issue #5042). Workaround on older builds: press F5 for the scene.
 - Launcher template: `LARP_DRIVER_CACHE_QUIET=1` on. Without it the NVIDIA driver's mapped shader cache held ~9.6 GB of RAM on a 32 GB PC, the game's own memory was paged out and play froze for 0.5-3 s, many times a minute in heavy scenes (larpcity #3977).
 - New (opt-in, `smart_throttle = 1` in controls.ini): smart keyboard pedals. Held W/S = full within ~0.25 s; a rhythm of taps = a steady part pedal at the tap rate; let go = zero at once. With `traffic_follow = 1` and the `chudlarp/mods/chudfollow` ViceHook plugin, tapped gas is capped to keep the car ahead's speed and a gap (holding W solid overrides).
-- New: `chudlarp/mods/joeydial`, a ViceHook plugin. Press F11 on foot and Joey brings your last car.
+- Removed: the JoeyDial plugin (it moved stolen and wrecked cars next to you).
 - Day save (RTX 4060, settings above, same session): **35.1 / 35.2 fps, 1% low 25.4 / 25.1, GPU 11.5 ms**; v2.2 33.6 / 23.1, GPU 14.1 ms.
 
 ## v2.0.0 — 2026-12-11

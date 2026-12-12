@@ -3218,7 +3218,7 @@ pub fn handle_window_message(
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
             {
                 if wparam == 0x7A /* VK_F11 */
-                    // Local: Shift+F11 only; plain F11 is left to plugins (JoeyDial).
+                    // Local: Shift+F11 only; plain F11 is left to plugins.
                     && unsafe {
                         windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10 /* VK_SHIFT */)
                     } < 0
