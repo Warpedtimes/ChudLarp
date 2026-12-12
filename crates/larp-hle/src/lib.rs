@@ -43,6 +43,7 @@ pub mod memcheck;
 pub mod settings;
 pub mod spatial_fallback;
 pub mod vehicle;
+pub mod smartdrive;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
