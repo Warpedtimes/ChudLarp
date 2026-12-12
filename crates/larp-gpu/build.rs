@@ -13,10 +13,22 @@ fn main() {
         return;
     }
     let mut build = cc::Build::new();
-    build.cpp(true).std("c++17").include("d3d12ma").file("d3d12ma/D3D12MemAlloc.cpp").file("d3d12ma/shim.cpp");
+    build
+        .cpp(true)
+        .std("c++17")
+        .include("d3d12ma")
+        .file("d3d12ma/D3D12MemAlloc.cpp")
+        .file("d3d12ma/shim.cpp")
+        .warnings(false);
     // The tests' helpers (`test-shim`: on for this crate's tests only, see Cargo.toml).
     if std::env::var_os("CARGO_FEATURE_TEST_SHIM").is_some() {
         build.file("d3d12ma/test_shim.cpp");
     }
-    build.warnings(false).compile("larp_d3d12ma");
+    // The shim catches what its counts throw (`d3d12ma/shim.cpp`); without
+    // `/EHsc` MSVC catches it but runs no destructor on the way, so a lock
+    // taken by a guard stays taken. GCC and Clang unwind by default.
+    if build.get_compiler().is_like_msvc() {
+        build.flag("/EHsc");
+    }
+    build.compile("larp_d3d12ma");
 }

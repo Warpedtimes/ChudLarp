@@ -2,6 +2,21 @@
 
 Versions are `MAJOR.MINOR.PATCH` (see CHUDLARP.md §1). Benchmarks use base fps with FG 2x and 3 minutes in the world, on a 9800X3D + RTX 4060 8 GB at 1080p with DLSS 0.58 preset M.
 
+## v2.3.0 — 2026-12-12
+- **Same shader cache as v2.0.0** (no rebuild). v2.1 and v2.2 were local test builds; their changes are included here.
+- From larpcity #4495 (splits #5691 #5692 #5695 #5696 #5697 #5698): frame generation presents on the pacer thread, early copy sends, direct card-memory writes, texture streaming off the render thread, VRAM compaction.
+- Present queue + async frame generation (`LARP_FG_PRESENT_QUEUE=1`, `LARP_FG_ASYNC=1`, `LARP_FG_ASYNC_DELAY_MS=11`, on in the launcher template): frame generation off the render queue, steadier lows.
+- Upstream #5963 (memory pager freeze fix) and a raw-input mouse thread from MiniXS/VODKA (`LARP_MOUSE_RAW_THREAD=0` for the old path).
+- **9 shader replacements ported from other forks**, each timed with `LARP_CARD_TIMES` against our translation (ms per frame, before → after):
+  - LarpCeption foliage meshes 89a62261 (1.51 → 0.55) and adc5c689 (0.55 → 0.17), plus fd465200 (0.20 → gone from the top list);
+  - Lowtide b0e293b1 (0.36 → 0.10) and 47ec4323; larp-fox 0f875cb8 (0.25 → 0.19), 3084ebdc/41a3abc0 depth-only cutouts, 59b1ba49.
+  - All are patched for the NVIDIA stale-root-constant bug (user data read at row + `USER_ZERO`), which is what made VODKA's graphics replacements show black or flashing objects.
+  - Tried and dropped because they were slower than the translation: 5a51983c (0.24 → 0.75), a53a7977 (0.28 → 0.49), d9fcb8a4, LarpCeption's foliage pixel pair, and other forks' versions of 2dc364df / 34fb51b8 / 7c649c42.
+- Opt-in `LARP_AB_CYCLE` (from metrofico): alternates switches in 30 s stretches within one run. The barrier read-skip switches it cycles did nothing on an RTX 4060.
+- Soft triggers back on **Shift+F11**; plain F11 is left to plugins. The optional menu keys (`ui_accept` / `ui_lb` / `ui_rb` / `ui_left` / `ui_right` in controls.ini) are back; all are off unless set.
+- New: `chudlarp/mods/joeydial`, a ViceHook plugin. Press F11 on foot and Joey brings your last car.
+- Day save (RTX 4060, settings above, same session): **35.1 / 35.2 fps, 1% low 25.4 / 25.1, GPU 11.5 ms**; v2.2 33.6 / 23.1, GPU 14.1 ms.
+
 ## v2.0.0 — 2026-12-11
 - **New shader cache (MAJOR):** the first start after upgrading recompiles shaders. Use a fresh cache folder.
 - Merged larpcity main cc87ef84 (about 190 commits, 90+ PRs), including:

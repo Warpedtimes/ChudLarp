@@ -28,8 +28,13 @@
 //! Note: D3D12 requires `SetResidencyPriority` to be called on committed
 //! resources or on the owning `ID3D12Heap` (never on placed resources).
 //!
-//! Enabled by default; set `LARP_RESIDENCY_PRIORITY=0` (or `off`/`false`/`no`)
-//! to disable for A/B testing.
+//! Enabled by default on cards with more than 12.5 GiB of their own memory
+//! (16 GB and up); off by default on 12 GB cards and smaller, where the
+//! priorities take more video memory (larp-dilih 1.3.2: "Cards with 12 GB or
+//! less keep more video memory free: Windows' video memory priorities are off
+//! there by default"; 8 GB players slowed down with them; VODKA has no tiers
+//! at all). `LARP_RESIDENCY_PRIORITY=1` (or `on`/`true`/`yes`) turns them on
+//! on any card, `=0` (or `off`/`false`/`no`) off on any card.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -97,15 +102,60 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         })
 }
 
-/// Whether WDDM residency priority tagging is active (`LARP_RESIDENCY_PRIORITY`, default on).
+/// Whether WDDM residency priority tagging is active ([`decide`]), for the
+/// card of `device`: decided at the first call and then for the run.
+pub(crate) fn enabled_on(device: &ID3D12Device) -> bool {
+    *ON.get_or_init(|| decide(own_memory(device)))
+}
+
+/// As [`enabled_on`], by the host's card where nothing decided yet (callers
+/// that run after the host is made).
 #[inline]
 pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = flag_on(std::env::var_os("LARP_RESIDENCY_PRIORITY").as_deref());
-        tracing::info!(on, "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY)");
-        on
-    })
+    *ON.get_or_init(|| decide(crate::host::host().map_or(0, |h| h.adapter_memory())))
+}
+
+static ON: OnceLock<bool> = OnceLock::new();
+
+/// [`enabled_on`] for a card of `own` bytes of its own memory (0: unknown),
+/// said once in the log.
+fn decide(own: u64) -> bool {
+    let asked = std::env::var_os("LARP_RESIDENCY_PRIORITY");
+    let on = on_by_card(asked.as_deref(), own);
+    tracing::info!(
+        on,
+        own_mb = own >> 20,
+        "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY; unset: on only on cards over 12.5 GiB, \
+         where they cost no memory that matters)"
+    );
+    on
+}
+
+/// The largest card (its own memory) that runs without the priorities unless
+/// asked: 12.5 GiB, so every 8, 10 and 12 GB card (an RTX 4070's 12,282 MB).
+const SMALL_CARD: u64 = 12_800 << 20;
+
+/// The rule of [`decide`]: the switch where it is set (on unless `0`, `off`,
+/// `false` or `no`), else on only for a card over [`SMALL_CARD`] or of
+/// unknown size.
+fn on_by_card(asked: Option<&std::ffi::OsStr>, own: u64) -> bool {
+    match asked {
+        Some(v) => flag_on(Some(v)),
+        None => own == 0 || own > SMALL_CARD,
+    }
+}
+
+/// The dedicated memory of the adapter `device` was made on, in bytes; 0
+/// where it cannot be asked.
+fn own_memory(device: &ID3D12Device) -> u64 {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+    // SAFETY: plain queries on a live device and a new factory.
+    unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter>(device.GetAdapterLuid()))
+            .and_then(|a| a.GetDesc())
+            .map_or(0, |d| d.DedicatedVideoMemory as u64)
+    }
 }
 
 fn flag_asked(value: Option<&std::ffi::OsStr>) -> bool {
@@ -165,7 +215,7 @@ pub(crate) const fn for_texture_flags(flags: u32) -> Option<Priority> {
 /// Must not be called on placed resources (call [`set_heap`] on their owning
 /// `ID3D12Heap` instead).
 pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, priority: Priority) {
-    if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
+    if !enabled_on(device) || !SUPPORTED.load(Ordering::Relaxed) {
         return;
     }
     if let Ok(pageable) = resource.cast::<ID3D12Pageable>() {
@@ -176,7 +226,7 @@ pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, pri
 /// Sets the WDDM residency priority of an `ID3D12Heap` (covering all resources
 /// placed inside it).
 pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) {
-    if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
+    if !enabled_on(device) || !SUPPORTED.load(Ordering::Relaxed) {
         return;
     }
     if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
@@ -240,7 +290,20 @@ mod tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-    use super::{Priority, counts, flag_on, for_texture_flags, set_heap, set_resource};
+    use super::{Priority, counts, flag_on, for_texture_flags, on_by_card, set_heap, set_resource};
+
+    #[test]
+    fn priorities_are_off_by_default_on_cards_of_12_gb_or_less() {
+        const MB: u64 = 1 << 20;
+        assert!(!on_by_card(None, 8_188 * MB), "8 GB");
+        assert!(!on_by_card(None, 10_240 * MB), "10 GB");
+        assert!(!on_by_card(None, 12_282 * MB), "12 GB");
+        assert!(on_by_card(None, 16_303 * MB), "16 GB");
+        assert!(on_by_card(None, 0), "unknown");
+        assert!(on_by_card(Some(OsStr::new("1")), 8_188 * MB), "asked on");
+        assert!(on_by_card(Some(OsStr::new("on")), 12_282 * MB), "asked on");
+        assert!(!on_by_card(Some(OsStr::new("0")), 16_303 * MB), "asked off");
+    }
 
     #[test]
     fn env_flag_defaults_on_and_respects_disable_values() {
@@ -300,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a D3D12 device"]
+    #[ignore = "requires a D3D12 device (on a card of 12 GB or less, with LARP_RESIDENCY_PRIORITY=1)"]
     fn set_residency_priority_succeeds_for_all_tiers_on_hardware() {
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: plain device creation on the default adapter.

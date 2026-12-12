@@ -4,7 +4,7 @@ A benchmarked performance fork of [LarpCity `larp`](https://github.com/larpcity/
 
 Every change in this fork was measured before it went in. Anything that cost fps or picture quality was left out.
 
-**Latest:** v2.0.0, based on larpcity `main` cc87ef84 (2026-12-10). See the [changelog](CHANGELOG-CHUDLARP.md).
+**Latest:** v2.3.0 (2026-12-12): v2.0.0 (larpcity `main` cc87ef84) plus #4495, async frame generation and 9 shader replacements from other forks. See the [changelog](CHANGELOG-CHUDLARP.md).
 
 ## Results
 
@@ -16,7 +16,7 @@ Measured on an RTX 4060 8 GB with a Ryzen 7 9800X3D at 1080p: DLSS 0.58 preset M
 | ChudLarp v1.0.0 | 35.5 fps, GPU 12.7 ms | 42.3 fps, lows 30.7 | |
 | ChudLarp v1.1.0 | 35.1–35.5 fps, lows 26–29 | 42.1 fps | |
 | VODKA v0.5.2 (built from source, same PC and scene) | 31.3 fps, lows 4.7 | | |
-| **ChudLarp v2.0.0** | | | **35.2 fps, lows 25.4** |
+| **ChudLarp v2.3.0** | | | **35.2 fps, lows 25.4, GPU 11.5 ms** |
 
 VODKA was measured by us: we built v0.5.2 from source and ran it on the same city scene and PC as ChudLarp v1.1.0. On that run ChudLarp was about 13% faster, with far steadier 1% lows (26–29 vs 4.7). Newer VODKA versions (0.5.3–0.5.5) have not been benchmarked here yet.
 
@@ -28,7 +28,7 @@ We never benchmarked stock larpcity larp on the same scenes, so this comparison 
 |---|---|---|---|
 | Default larp (larpcity / CNF) | about 24–30 | off | Community self-reports collected by [cnfgta.com](https://cnfgta.com/cnf-larp-rtx-4060-rtx-5090-benchmarks) (DLSS Balanced) |
 | Default larp-based build, laptop 140 W | about 30, dips to 18–22 | not stated | [gamegpu](https://en.gamegpu.com/news/igry/grand-theft-auto-vi-protestirovali-na-noutbuke-s-geforce-rtx-4060-v-neofitsialnom-porte) |
-| **ChudLarp v2.0.0** (desktop) | **35.2** | **on (default)** | Our day-save runs above |
+| **ChudLarp v2.3.0** (desktop) | **35.2** | **on (default)** | Our day-save runs above |
 
 **Rough estimate:** ChudLarp runs about **15–45% faster than default larp** on an RTX 4060, with ray tracing on instead of off. With frame generation 2x, the fps you see is about double the base figure.
 

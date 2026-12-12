@@ -1047,7 +1047,35 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    // ChudLarp: the card's time by kind of work (the parts of "between lists" left out: they are in it).
+    {
+        let mut by = [0.0f64; 6];
+        for (ms, _, _, name) in &all {
+            let i = if name.starts_with("layer") {
+                0
+            } else if name.starts_with(DRAWS) || name.starts_with("draws") {
+                1
+            } else if name.starts_with("compute") || name.starts_with("dispatches") {
+                2
+            } else if name.starts_with(BETWEEN) {
+                if name.starts_with(&format!("{BETWEEN}:")) {
+                    continue;
+                }
+                3
+            } else if name.starts_with("list start") {
+                4
+            } else {
+                5
+            };
+            by[i] += ms;
+        }
+        tracing::info!(
+            "the card's time by kind (LARP_CARD_TIMES), ms a frame: layer {:.2}, draws {:.2}, dispatches {:.2}, between lists {:.2}, list starts {:.2}, other {:.2}",
+            by[0], by[1], by[2], by[3], by[4], by[5]
+        );
+    }
     crate::framewaits::report(frames);
+    crate::submitzones::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
     if !stood.is_empty() {

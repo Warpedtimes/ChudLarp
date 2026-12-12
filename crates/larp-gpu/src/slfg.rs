@@ -992,6 +992,9 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         options.color_width = size[0];
         options.color_height = size[1];
         options.on_error_callback = Some(present_error);
+        // ChudLarp: `LARP_SL_QUEUE_PARALLEL=1` (sl::DLSSGQueueParallelismMode::eBlockNoClientQueues):
+        // the generation does not hold our queue back; it overlaps the next frame.
+        options.queue_parallelism_mode = queue_parallelism();
         // SAFETY: filled options for viewport 0, on the presenting thread.
         unsafe { set_options(&viewport, &options) }
     };
@@ -1211,4 +1214,16 @@ mod tests {
         assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
         assert_eq!(plugin_search_paths(sl, None).len(), 1);
     }
+}
+
+/// The DLSS-G queue parallelism mode asked for (`LARP_SL_QUEUE_PARALLEL`, 0 or 1; 0 by default).
+fn queue_parallelism() -> u32 {
+    static MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let m = std::env::var("LARP_SL_QUEUE_PARALLEL").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0).min(1);
+        if m != 0 {
+            tracing::info!("Streamline: DLSS-G queue parallelism: our queues are not blocked (LARP_SL_QUEUE_PARALLEL=1)");
+        }
+        m
+    })
 }

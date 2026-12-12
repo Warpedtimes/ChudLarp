@@ -3525,6 +3525,11 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        // A compute list (`LARP_ASYNC_COMPUTE=1`) has none of the graphics
+        // stages' state to set again, and may not name it.
+        if list.is_compute() {
+            return;
+        }
         if self.targets_set {
             self.targets_viewed(list);
         } else {
@@ -3734,6 +3739,7 @@ impl State {
         if !self.bind(list, p, false) {
             return false;
         }
+        crate::vrs::apply(list, p);
         if !self.input_buffers(list, p.slots, indexed) {
             return false;
         }
