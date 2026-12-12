@@ -13,6 +13,7 @@ Versions are `MAJOR.MINOR.PATCH` (see CHUDLARP.md §1). Benchmarks use base fps 
   - All are patched for the NVIDIA stale-root-constant bug (user data read at row + `USER_ZERO`), which is what made VODKA's graphics replacements show black or flashing objects.
   - Tried and dropped because they were slower than the translation: 5a51983c (0.24 → 0.75), a53a7977 (0.28 → 0.49), d9fcb8a4, LarpCeption's foliage pixel pair, and other forks' versions of 2dc364df / 34fb51b8 / 7c649c42.
 - Soft triggers back on **Shift+F11**; plain F11 is left to plugins. The optional menu keys (`ui_accept` / `ui_lb` / `ui_rb` / `ui_left` / `ui_right` in controls.ini) are back; all are off unless set.
+- Fix: the hospital wheelchair shootout ("Discharged") can be shot with the mouse again. Before, keyboard driving took the wheelchair for a car: left mouse was sent as RB and only W fired. The wheel's keys now apply only while the game runs that seat's gas / brake controls (OpenTurkishLarp c2d1c05d, from larpcity issue #5042). Workaround on older builds: press F5 for the scene.
 - New: `chudlarp/mods/joeydial`, a ViceHook plugin. Press F11 on foot and Joey brings your last car.
 - Day save (RTX 4060, settings above, same session): **35.1 / 35.2 fps, 1% low 25.4 / 25.1, GPU 11.5 ms**; v2.2 33.6 / 23.1, GPU 14.1 ms.
 
