@@ -19321,6 +19321,13 @@ impl Host {
             let flown = match (slot, pq) {
                 (Some(i), Some(q)) => {
                     p.ahead[i].1 = q.run(self, &copy.list);
+                    // A frame read back at once (a saved or listed frame):
+                    // its copy must have run before the read-back buffer
+                    // is read and let go, as on the graphics queue's own
+                    // list (`read_now` keeps that one off the ahead lists).
+                    if read_now {
+                        q.idle();
+                    }
                     0
                 }
                 (Some(i), None) => {
