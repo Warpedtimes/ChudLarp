@@ -631,6 +631,9 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
 ///   props (43e24028), terrain (43fc2af1), foliage (64ea0f34, 6539386a),
 ///   hair (2d0cace6), the depth-of-field composite (456f02b5) and ped meshes
 ///   (f841ad74, 5bd95fde).
+///   Local: the foliage pair (64ea0f34, 6539386a) are LarpCeption's now, written
+///   for its foliage mesh replacements (89a62261, adc5c689) and reading user data
+///   at row + USER_ZERO, so they are used.
 /// - `LARP_REPLACE_DEFERRED_LIGHTING=1`: larpcity PR #2890 (open, not in
 ///   main or VODKA), the clustered deferred main lighting of every lit
 ///   pixel (1cd9bc63, and 78a7a69c with sheen and fuzz) rewritten in three
@@ -640,8 +643,6 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
 const RETIRED: &[(&str, &str)] = &[
     ("43e24028d4a1faef.pixel", "LARP_REPLACE_VODKA_GRAPHICS"),
     ("43fc2af1f70920f1.pixel", "LARP_REPLACE_VODKA_GRAPHICS"),
-    ("64ea0f3428db6a24.pixel", "LARP_REPLACE_VODKA_GRAPHICS"),
-    ("6539386abadf88c7.pixel", "LARP_REPLACE_VODKA_GRAPHICS"),
     ("2d0cace65bc05bb2.pixel", "LARP_REPLACE_VODKA_GRAPHICS"),
     ("456f02b52910aabc.pixel", "LARP_REPLACE_VODKA_GRAPHICS"),
     ("f841ad74ec6e7367.mesh", "LARP_REPLACE_VODKA_GRAPHICS"),
