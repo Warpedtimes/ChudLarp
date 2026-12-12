@@ -15,7 +15,7 @@
 //!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes.
 //!   With `LARP_MAP_MOUSE=wheel` it stays captured there (no cursor): the wheel
 //!   zooms and the buttons press what they press in play
-//! - `Ctrl+F11` (local; upstream `F11`): analog trigger keys for minigames that want a trigger held part of the
+//! - `F12` (local; upstream `F11`): analog trigger keys for minigames that want a trigger held part of the
 //!   way (the safe drill): the move right / left keys raise and lower the left
 //!   trigger, the D-pad up / down keys the right one, and each stays where it is left
 
@@ -266,7 +266,7 @@ fn toggle_analog_triggers() -> bool {
     unsafe {
         MessageBeep(if on { MB_ICONASTERISK } else { MB_OK });
     }
-    tracing::info!(on, "mouse: analog trigger keys toggled (Ctrl+F11)");
+    tracing::info!(on, "mouse: analog trigger keys toggled (F12)");
     on
 }
 
@@ -3321,12 +3321,8 @@ pub fn handle_window_message(
                         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                         return true;
                     }
-                } else if wparam == 0x7A /* VK_F11 */
-                    // Local: Ctrl+F11 (plain F11 is JoeyDial's, Shift+F11 soft triggers).
-                    && unsafe {
-                        windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11 /* VK_CONTROL */)
-                    } < 0
-                {
+                } else if wparam == 0x7B /* VK_F12 */ {
+                    // Local: F12 (upstream F11; plain F11 is JoeyDial's, Shift+F11 soft triggers).
                     toggle_analog_triggers();
                     return true;
                 } else if wparam == 0x77 /* VK_F8 */
